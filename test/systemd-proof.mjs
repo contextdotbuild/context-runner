@@ -84,8 +84,8 @@ for (const engine of ["claude", "codex"]) {
       assert.ok(first.externalThreadId);
       const followup = command(target.id, { kind: "message", externalThreadId: first.externalThreadId, text: "first follow-up" });
       state.commands.push(followup);
-      // add-project wakes the installed process and proves the CLI updates the same connection.
-      await invoke("add-project", extra);
+      // Adding a project wakes the installed process and updates the same connection.
+      await invoke("add", extra);
       const second = await until(() => summary(followup.outboxId));
       assert.equal(second.externalThreadId, first.externalThreadId);
       assert.notEqual(second.reportId, first.reportId);

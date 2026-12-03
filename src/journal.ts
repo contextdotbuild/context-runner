@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { RunnerError, version, type Command, type Report } from "./protocol.js";
 
 type Phase = "preparing" | "invoked" | "finished";
@@ -29,6 +29,7 @@ export class Journal {
   private db: DatabaseSync;
 
   constructor(path: string) {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -164,6 +165,7 @@ export class Journal {
 }
 
 export function lock(path: string) {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const db = new DatabaseSync(path);
   try {
     db.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE");

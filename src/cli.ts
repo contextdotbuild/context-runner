@@ -20,7 +20,7 @@ const usage = `Connect once and run coding tasks from Context.
   context-runner connect <claude|codex> [--project <dir>...] [--name <label>]
                          [--url <mcp-runner-url> | --staging] [--full-access]
   context-runner status
-  context-runner add-project <dir>
+  context-runner add <dir> (alias: add-project)
   context-runner remove-project <dir>
   context-runner logs
   context-runner run --foreground
@@ -126,7 +126,7 @@ async function connect(paths: Paths, args: string[]) {
   const config: Config = { id: randomBytes(10).toString("hex"), kind, name, path, projects,
     fullAccess: values["full-access"] ?? false };
   await management(paths, async () => {
-    if (await readConfig(paths)) throw new RunnerError("A runner is already configured. Use add-project to share another project.");
+    if (await readConfig(paths)) throw new RunnerError("A runner is already configured. Use add to share another project.");
     console.log(`Sharing project names and runner session titles for ${projects.map(item => item.path).join(", ")}.`);
     if (config.fullAccess) console.log(`${label(kind)} will have full access to this user account's files and commands.`);
     const connection = await authorize(fetch, url, name, browser, controller.signal);
@@ -220,9 +220,9 @@ async function main([command, ...args]: string[]) {
   }
   const paths = statePaths();
   if (command === "connect") return connect(paths, args);
-  if (command === "add-project" || command === "remove-project") {
+  if (command === "add" || command === "add-project" || command === "remove-project") {
     if (args.length !== 1) throw new RunnerError(`Usage: context-runner ${command} <dir>`);
-    return changeProject(paths, command, args[0]);
+    return changeProject(paths, command === "add" ? "add-project" : command, args[0]);
   }
   if (command === "run" && args.length === 1 && args[0] === "--foreground") {
     const config = await requiredConfig(paths);

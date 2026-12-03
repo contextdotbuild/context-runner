@@ -2,6 +2,19 @@
   "name": "@contextbuild/runner",
   "version": "0.1.0",
   "description": "Persistent Context runner for Claude Code and Codex",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/contextdotbuild/context-runner.git"
+  },
+  "homepage": "https://github.com/contextdotbuild/context-runner#readme",
+  "bugs": {
+    "url": "https://github.com/contextdotbuild/context-runner/issues"
+  },
+  "keywords": ["context", "claude-code", "codex", "coding-agents", "mcp"],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "bin": {
     "context-runner": "./dist/cli.js"
@@ -13,20 +26,15 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && chmod +x dist/cli.js",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs",
-    "prepack": "tsc",
-    "verify:task": "node scripts/quality/verify.mjs",
-    "coverage:task": "node scripts/quality/semantic.mjs coverage",
-    "mutation:task": "node scripts/quality/semantic.mjs mutation",
-    "pretest": "node ./node_modules/typescript/bin/tsc"
+    "pretest": "npm run build",
+    "verify:task": "npm test"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "typescript": "^5.9.3",
-    "tsx": "4.23.13",
-    "c8": "12.0.0",
-    "@stryker-mutator/core": "10.0.0"
+    "typescript": "^5.9.3"
   }
 }

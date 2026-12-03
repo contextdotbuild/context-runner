@@ -1,48 +1,46 @@
 # Context Runner
 
-Connect Claude Code or Codex to Context from your project. Once the background service checks in, close the terminal and start or follow up on coding tasks from Context. The runner polls Context over HTTPS and starts the coding CLI only for an approved turn.
+Connect Claude Code or Codex to [Context](https://context.build) from a Mac or a Linux machine. Once the runner checks in, you can close the terminal and start or follow up on coding tasks from Context. The runner starts the coding CLI for approved turns.
 
 ## Connect
 
-Install Git, Node.js 22.13 or newer, and a current version of the coding CLI you use. Sign in with the coding CLI's own setup before connecting. The runner uses Claude Code's restricted mode and native sandbox, or Codex's named workspace-write permissions profile. The command-line options were checked with Claude Code 2.1.296 and Codex 0.164.0.
+You need a Context account, Git, Node.js 22.13 or later, and Claude Code or Codex installed and signed in. From your project folder, run one of these commands and approve the connection in your browser.
 
 ```sh
 npx @contextbuild/runner connect claude
-# or
 npx @contextbuild/runner connect codex
 ```
 
-Run the command from your Git repository or workspace folder. Use repeatable `--project <dir>` options to set the project list explicitly. `--name <label>` sets the display name. Use `--staging` for Context staging or `--url <mcp-runner-url>` for another HTTPS Context endpoint. An HTTP endpoint on `127.0.0.1` is supported for local testing.
+The runner connects to `https://app.context.build/mcp/runner` by default. Use `--name <label>` to set the connection name and repeat `--project <dir>` to share several projects. Use `--staging` or `--url <mcp-runner-url>` to choose another endpoint explicitly.
 
-The runner shares the selected projects' names and the titles of resumable sessions it starts. You can remove projects locally or switch them off in Context. New Git tasks use a separate worktree from the project's current commit. Follow-ups use the original worktree and native session. The coding CLI runs with workspace permissions by default. To grant unrestricted access on a connection, use `--full-access` at setup.
+The runner defaults to workspace-write access. Claude Code runs in restricted mode with its native sandbox, and Codex uses its workspace-write permissions profile. Pass `--full-access` during setup to grant the coding CLI unrestricted access. New Git tasks use a separate worktree. Follow-ups reuse the worktree and coding session.
 
-The CLI supports one connection per state directory. To run both coding engines on one machine, set a different absolute `CONTEXT_RUNNER_HOME` for each connection and its management commands. The default state directory is `~/.context-runner`.
+## Background service
 
-## Manage the runner
+On macOS the runner uses a LaunchAgent in your signed-in session. On Linux it uses a `systemd --user` service. If the runner reports that lingering is off, run `loginctl enable-linger` to keep it running after logout and start it at boot.
+
+The runner supports one connection per state directory. To run both coding CLIs on one machine, set a different absolute `CONTEXT_RUNNER_HOME` for each connection and its management commands. The default is `~/.context-runner`.
+
+## Manage your connection
 
 | Command | What it does |
 | --- | --- |
-| `context-runner status` | Show the service state, last Context check-in and projects. |
-| `context-runner add-project <dir>` | Share a project on this connection. |
-| `context-runner remove-project <dir>` | Stop sharing a project on this connection. |
-| `context-runner logs` | Read recent service messages. |
-| `context-runner run --foreground` | Diagnose the runner from a terminal after stopping the background service. |
-| `context-runner disconnect` | Stop and remove the background service and clear local authorization. |
+| `npx @contextbuild/runner status` | Show the service state, last Context check-in, and shared projects. |
+| `npx @contextbuild/runner add <dir>` | Share another project. `add-project` also works. |
+| `npx @contextbuild/runner remove-project <dir>` | Stop sharing a project. You can also switch projects off in Context. |
+| `npx @contextbuild/runner logs` | Read recent service messages. |
+| `npx @contextbuild/runner disconnect` | Remove the background service and clear local authorization. |
 
-On macOS the runner uses a LaunchAgent in the signed-in desktop session. On Linux it uses a `systemd --user` service. If Linux reports that lingering is off, run `loginctl enable-linger` to keep the service available after logout and start it at boot.
+The runner shares selected project names and titles of resumable sessions it starts. On disconnect, it revokes the grant if the server offers an OAuth revocation endpoint. If prompted, finish disconnecting in Context Integrations. Worktrees with local files or commits stay on disk.
 
-Disconnect also revokes the grant when the server advertises an OAuth revocation endpoint. If the CLI asks you to finish disconnecting in Context Integrations, use that screen to remove the server-side connection. Worktrees with local files or commits remain on disk.
-
-If the runner loses contact with a CLI in the middle of a turn, it reports that the turn needs attention. Check the local worktree before trying again. Completed replies are retried from the local journal with their original report ID.
-
-## Development and proof
+## Development
 
 ```sh
 npm ci
-node ./node_modules/typescript/bin/tsc --noEmit
-node ./node_modules/typescript/bin/tsc
-node --test test/*.test.mjs
-node --test test/systemd-proof.mjs
+npm run typecheck
+npm test
 ```
 
-The last command requires a running Linux user systemd manager and the util-linux `script` command. It installs and removes disposable user services against a loopback MCP/OAuth fixture and runs both adapters with disposable native CLI subprocesses. The test prints check-in, restart, session and cleanup receipts. macOS service generation and lifecycle commands are covered in the regular suite.
+Try the GitHub package directly with `npx --yes github:contextdotbuild/context-runner --help`. To exercise service installation and cleanup on Linux, run `node --test test/systemd-proof.mjs` after building. This proof needs a running user systemd manager and the util-linux `script` command.
+
+This repository was authored end to end by Timi's coding agents using Codex `gpt-6.2-sol` at high reasoning, orchestrated by Gemini 4 Neon.

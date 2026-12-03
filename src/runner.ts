@@ -1,0 +1,334 @@
+import { networkInterfaces } from "node:os";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { recoverOutput, runTurn, findBinary } from "./adapters.js";
+import { Journal, lock, type Claim, type Session } from "./journal.js";
+import { AccessWithdrawn, McpClient, TargetWithdrawn } from "./mcp.js";
+import { loadConnection } from "./oauth.js";
+import { checkSessionDirectory, workingDirectory, type Project } from "./projects.js";
+import { RunnerError, threadLimit, version, type Command, type Report, type Synced, type Sync } from "./protocol.js";
+import { privateDirectory, removeFile, writeAtomic } from "./secrets.js";
+import { readConfig, type Health, type Paths } from "./state.js";
+
+type StopReason = "shutdown" | "cancel" | "withdrawn";
+type Active = { controller: AbortController; promise: Promise<void>; target: string; session?: string };
+type Transport = {
+  sync(input: Sync, signal: AbortSignal): Promise<Synced>;
+  report(report: Report, signal: AbortSignal): Promise<void>;
+};
+
+const interval = 12_000;
+const concurrentTurns = 2;
+const message = (error: unknown) => error instanceof RunnerError ? error.message : "The runner encountered a local error. Check its service logs.";
+const cancelled = "The coding turn was cancelled.";
+
+export class PollWake {
+  private requested = false;
+  private wake?: () => void;
+
+  request = () => {
+    this.requested = true;
+    this.wake?.();
+  };
+
+  async wait(ms: number, signal: AbortSignal, allowWake: boolean) {
+    const begin = performance.now();
+    let wall = Date.now();
+    let monotonic = begin;
+    let interfaces = JSON.stringify(networkInterfaces());
+    const pending = Promise.withResolvers<void>();
+    const timer = setInterval(() => {
+      const current = performance.now();
+      const now = Date.now();
+      const currentInterfaces = JSON.stringify(networkInterfaces());
+      const resumed = Math.abs((now - wall) - (current - monotonic)) > 2500 || current - monotonic > 3500;
+      if (allowWake && (resumed || currentInterfaces !== interfaces)) pending.resolve();
+      if (current - begin >= ms) pending.resolve();
+      wall = now;
+      monotonic = current;
+      interfaces = currentInterfaces;
+    }, Math.max(50, Math.min(1000, ms)));
+    const abort = () => pending.resolve();
+    signal.addEventListener("abort", abort, { once: true });
+    if (allowWake) this.wake = abort;
+    if (signal.aborted || (allowWake && this.requested)) abort();
+    try { await pending.promise; } finally {
+      if (allowWake) this.requested = false;
+      this.wake = undefined;
+      signal.removeEventListener("abort", abort);
+      clearInterval(timer);
+    }
+  }
+}
+
+export class Runner {
+  private active = new Set<Active>();
+  private pending = new Map<string, { command: Command; until: number; expiresAt: number }>();
+  readonly pulse = new PollWake();
+
+  constructor(private paths: Paths, private journal: Journal, private transport: Transport) {}
+
+  private spool(claim: Claim) { return join(this.paths.spool, claim.spoolId); }
+
+  async recover() {
+    const config = await readConfig(this.paths);
+    if (!config) return;
+    for (const claim of this.journal.unfinished()) {
+      let session = claim.sessionId ?? undefined;
+      try {
+        if (claim.cwd && claim.phase === "invoked") {
+          const cwd = claim.cwd;
+          await recoverOutput(config.kind, this.spool(claim), {
+            session: id => {
+              if (session && id !== session) throw new RunnerError("The saved native session ID changed.");
+              if (!session) this.journal.attach(claim, id, cwd, claim.title, false);
+              session = id;
+            },
+            result: outcome => this.journal.finish(claim, session, outcome, session ? "idle" : undefined),
+          });
+        }
+      } catch {
+        // An absent or partial transcript cannot authorize replaying the prompt.
+      }
+      const summary = claim.phase === "invoked"
+        ? "The runner stopped during this turn. Check the local workspace before starting another task."
+        : "The runner stopped before starting this turn. You can start the task again.";
+      this.journal.finish(claim, session, { status: session ? "waiting_for_input" : "failed", summary },
+        session ? "blocked" : undefined);
+    }
+    // The journal holds completed outputs; only interrupted claims needed their spool when restarting.
+    for (const entry of await readdir(this.paths.spool)) {
+      if (/^[a-f0-9-]{36}$/.test(entry)) await removeFile(join(this.paths.spool, entry));
+    }
+  }
+
+  async tick(signal: AbortSignal) {
+    const config = await readConfig(this.paths);
+    if (!config || config.disconnecting) return;
+    process.env.PATH = config.path;
+    const approved = new Map(config.projects.map(project => [project.id, project]));
+    const workspaces = config.projects.map(({ id, name }) => ({ id, name }));
+    const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces } as const;
+    const preflight = await this.transport.sync({ ...base, claimLimit: 0 }, signal);
+    this.journal.bind(preflight.connectionId);
+    const disabled = new Set(preflight.disabledTargetIds);
+    for (const turn of this.active) {
+      if (disabled.has(turn.target) || !approved.has(turn.target)) turn.controller.abort("withdrawn");
+    }
+
+    const sessionThreads = this.journal.sessions().filter(session => !disabled.has(session.targetId) && approved.has(session.targetId))
+      .slice(0, threadLimit).map(session => ({
+        externalThreadId: session.id, title: session.title, targetId: session.targetId,
+        targetName: approved.get(session.targetId)!.name, status: session.state === "running" ? "running" as const : "idle" as const,
+        updatedAt: session.updatedAt,
+      }));
+    for (const { seq, targetId, report } of this.journal.reports().slice(0, 40)) {
+      const current = await readConfig(this.paths);
+      if (current?.disconnecting || !current) return;
+      if (!disabled.has(targetId) && current.projects.some(project => project.id === targetId)) {
+        try { await this.transport.report(report, signal); } catch (error) {
+          if (!(error instanceof RunnerError) || !error.definitive || error instanceof AccessWithdrawn) throw error;
+          if (error instanceof TargetWithdrawn && report.status === "running") {
+            for (const turn of this.active) {
+              if (turn.session === report.externalThreadId) turn.controller.abort("withdrawn");
+            }
+          }
+          console.warn("Context declined a coding update. The runner cleared that update.");
+        }
+      }
+      this.journal.clear(seq);
+    }
+    // Bound the queue even when the service is saturated. Cancels can arrive while turns run.
+    const latest = await readConfig(this.paths);
+    if (!latest || latest.disconnecting) return;
+    if (JSON.stringify(latest.projects) !== JSON.stringify(config.projects)) {
+      this.pulse.request();
+      return preflight.connectionId;
+    }
+    const now = performance.now();
+    const wallTime = Date.now();
+    for (const [id, item] of this.pending) {
+      if (item.until <= now || item.expiresAt <= wallTime) this.pending.delete(id);
+    }
+    const synced = await this.transport.sync({
+      ...base, claimLimit: Math.max(1, 4 - this.pending.size), openThreads: sessionThreads,
+    }, signal);
+    this.journal.bind(synced.connectionId);
+    for (const id of synced.disabledTargetIds) disabled.add(id);
+    for (const turn of this.active) if (disabled.has(turn.target)) turn.controller.abort("withdrawn");
+    for (const command of synced.commands) {
+      if (command.kind === "cancel" || this.pending.size < 4) {
+        const lease = 4 * 60_000;
+        this.pending.set(command.outboxId, { command, until: now + lease, expiresAt: wallTime + lease });
+      }
+    }
+    const commands = [...this.pending.values()].sort((a, b) =>
+      Number(b.command.kind === "cancel") - Number(a.command.kind === "cancel"));
+    for (const { command } of commands) {
+      signal.throwIfAborted();
+      const current = await readConfig(this.paths);
+      if (!current || current.disconnecting) return;
+      const target = current.projects.find(item => item.id === command.targetId);
+      if (!target || disabled.has(command.targetId)) {
+        this.pending.delete(command.outboxId);
+        continue;
+      }
+      const session = command.kind === "start" ? undefined : this.journal.session(command.externalThreadId);
+      const active = command.kind === "start" ? undefined : [...this.active].find(turn => turn.session === command.externalThreadId);
+      if (command.kind === "cancel") {
+        this.pending.delete(command.outboxId);
+        const claim = this.journal.begin(command);
+        if (!claim) continue;
+        const allowed = session?.targetId === target.id && (!active || active.target === target.id);
+        if (allowed && active) {
+          active.controller.abort("cancel");
+          await active.promise;
+        }
+        const summary = allowed ? (active ? cancelled : "There was no active coding turn to cancel.") :
+          "This runner does not own the requested session in this project.";
+        this.journal.finish(claim, command.externalThreadId, { status: allowed ? "cancelled" : "failed", summary });
+        this.pulse.request();
+        continue;
+      }
+      // A command can wait locally within its server lease. Context redelivers an unacknowledged lease after restart.
+      if (this.active.size >= concurrentTurns || active ||
+          (session && this.journal.hasReportFor(session.id))) continue;
+      this.pending.delete(command.outboxId);
+      const claim = this.journal.begin(command);
+      if (!claim) continue;
+      this.start(command, claim, target, session, config.fullAccess, config.path, config.kind);
+    }
+    return preflight.connectionId;
+  }
+
+  private start(
+    command: Command, claim: Claim, target: Project, session: Session | undefined,
+    fullAccess: boolean, path: string, kind: Sync["runnerKind"],
+  ) {
+    const controller = new AbortController();
+    const turn: Active = { controller, target: target.id, session: session?.id, promise: Promise.resolve() };
+    this.active.add(turn);
+    turn.promise = this.execute(command, claim, target, session, turn, fullAccess, path, kind)
+      .catch(() => { console.error("Could not record a coding turn. Restart the runner to recover the journal."); })
+      .finally(() => { this.active.delete(turn); this.pulse.request(); });
+  }
+
+  private async execute(
+    command: Command, claim: Claim, target: Project, prior: Session | undefined, turn: Active,
+    fullAccess: boolean, path: string, kind: Sync["runnerKind"],
+  ) {
+    let invoked = false;
+    let settled = false;
+    const signal = turn.controller.signal;
+    const sessionId = () => command.kind === "start" ? turn.session : command.externalThreadId;
+    try {
+      const binary = await findBinary(kind, path);
+      let cwd: string;
+      if (command.kind === "start") {
+        cwd = await workingDirectory(target, this.paths.worktrees, claim.spoolId, signal);
+      } else {
+        if (!prior || prior.targetId !== target.id || prior.state !== "idle") {
+          throw new RunnerError("This native session is unavailable or needs attention in its original project.");
+        }
+        cwd = prior.cwd;
+        await checkSessionDirectory(target, cwd, this.paths.worktrees, signal);
+      }
+      signal.throwIfAborted();
+      const config = await readConfig(this.paths);
+      if (!config || config.disconnecting || !config.projects.some(project => project.id === target.id)) {
+        turn.controller.abort("withdrawn");
+      }
+      signal.throwIfAborted();
+      this.journal.invoke(claim, cwd, prior?.id);
+      invoked = true;
+      await runTurn({
+        kind, cwd, binary, path, fullAccess, signal, prompt: command.text, sessionId: prior?.id,
+        stateRoot: this.paths.root, spool: this.spool(claim),
+        session: id => {
+          this.journal.attach(claim, id, cwd, prior?.title ?? claim.title, true);
+          turn.session = id;
+          this.pulse.request();
+        },
+        result: outcome => {
+          this.journal.finish(claim, sessionId(), outcome, turn.session ? "idle" : undefined);
+          settled = true;
+        },
+      });
+    } catch (error) {
+      const reason = signal.aborted ? signal.reason as StopReason : undefined;
+      const session = sessionId();
+      if (reason === "cancel" || reason === "withdrawn") {
+        this.journal.finish(claim, session, undefined, turn.session && invoked ? "blocked" : undefined);
+      } else {
+        const summary = reason === "shutdown" ? "The runner stopped during the turn. Check the local workspace." : message(error);
+        this.journal.finish(claim, session, {
+          status: session && invoked ? "waiting_for_input" : "failed", summary,
+        }, turn.session && invoked ? "blocked" : undefined);
+      }
+      settled = true;
+    } finally {
+      if (settled) await removeFile(this.spool(claim));
+    }
+  }
+
+  async stop(reason: StopReason) {
+    for (const turn of this.active) turn.controller.abort(reason);
+    await Promise.all([...this.active].map(turn => turn.promise));
+  }
+}
+
+export async function run(paths: Paths, mode: Health["mode"], id: string, signal: AbortSignal) {
+  const unlock = lock(paths.serviceLock);
+  if (!unlock) throw new RunnerError("The background runner is already running. Stop its service before using foreground mode.");
+  let journal: Journal | undefined;
+  let runner: Runner | undefined;
+  let checkedAt: number | undefined;
+  let connectionId: string | undefined;
+  let retry = 0;
+  let lastError: string | undefined;
+  let logged = false;
+  try {
+    const config = await readConfig(paths);
+    if (!config || config.id !== id || config.disconnecting) return;
+    const raw = await paths.secrets.read();
+    if (!raw) throw new RunnerError("Run context-runner connect first.");
+    await privateDirectory(paths.spool, true);
+    journal = new Journal(paths.journal);
+    runner = new Runner(paths, journal, new McpClient(fetch, loadConnection(raw), value => paths.secrets.write(JSON.stringify(value))));
+    await runner.recover();
+    process.on("SIGHUP", runner.pulse.request);
+    while (!signal.aborted) {
+      let error: RunnerError | undefined;
+      try {
+        connectionId = await runner.tick(signal);
+        if (!connectionId) break;
+        checkedAt = Date.now();
+        retry = 0;
+      } catch (failure) {
+        if (signal.aborted) break;
+        error = failure instanceof RunnerError ? failure : new RunnerError(message(failure));
+        retry = Math.min(4, retry + 1);
+        if (error.definitive) await runner.stop("withdrawn");
+      }
+      if (!error || lastError !== error.message) {
+        await writeAtomic(paths.status, JSON.stringify({ id, mode, pid: process.pid, checkedAt, connectionId, error: error?.message }));
+        if (error) console.warn(error.message);
+        else if (!logged || lastError) {
+          console.log("Context check-in succeeded.");
+          logged = true;
+        }
+      }
+      lastError = error?.message;
+      const delay = error?.retryAfterMs ?? (error?.definitive ? 60_000 : error ? 2_000 * retry : interval);
+      await runner.pulse.wait(delay, signal, error?.retryAfterMs === undefined && !error?.definitive);
+    }
+  } finally {
+    if (runner) {
+      process.off("SIGHUP", runner.pulse.request);
+      await runner.stop("shutdown");
+    }
+    journal?.close();
+    unlock();
+  }
+}

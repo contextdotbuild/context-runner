@@ -1,0 +1,7 @@
+node_modules/
+coverage/
+reports/
+.stryker-tmp/
+.quality-tmp/
+dist/
+*.tgz

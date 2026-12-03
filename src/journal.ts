@@ -1,0 +1,176 @@
+import { createHash, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+import { RunnerError, version, type Command, type Report } from "./protocol.js";
+
+type Phase = "preparing" | "invoked" | "finished";
+export type Session = {
+  id: string;
+  targetId: string;
+  cwd: string;
+  title: string;
+  updatedAt: number;
+  state: "running" | "idle" | "blocked";
+};
+export type Claim = {
+  outboxId: string;
+  taskId: string;
+  targetId: string;
+  operation: string;
+  digest: string;
+  phase: Phase;
+  cwd: string | null;
+  sessionId: string | null;
+  title: string;
+  spoolId: string;
+};
+type Outcome = Pick<Report, "status" | "summary" | "prUrl" | "question">;
+
+export class Journal {
+  private db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      CREATE TABLE IF NOT EXISTS claims (
+        outboxId TEXT PRIMARY KEY, taskId TEXT NOT NULL, targetId TEXT NOT NULL,
+        operation TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, phase TEXT NOT NULL,
+        cwd TEXT, sessionId TEXT, title TEXT NOT NULL, spoolId TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY, targetId TEXT NOT NULL, cwd TEXT NOT NULL,
+        title TEXT NOT NULL, updatedAt INTEGER NOT NULL, state TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS reports (
+        seq INTEGER PRIMARY KEY, targetId TEXT NOT NULL, payload TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS scope (connectionId TEXT PRIMARY KEY);
+    `);
+  }
+
+  close() { this.db.close(); }
+
+  private transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const value = fn();
+      this.db.exec("COMMIT");
+      return value;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  bind(connectionId: string) {
+    const existing = this.db.prepare("SELECT connectionId FROM scope").get();
+    if (existing && existing.connectionId !== connectionId) {
+      throw new RunnerError("Context changed this runner's connection. Disconnect and reconnect.", true);
+    }
+    if (!existing) this.db.prepare("INSERT INTO scope VALUES (?)").run(connectionId);
+  }
+
+  begin(command: Command): Claim | undefined {
+    const thread = command.kind === "start" ? command.title : command.externalThreadId;
+    const digest = createHash("sha256").update(JSON.stringify([
+      command.kind, command.taskId, command.targetId, command.text, command.workUrl, command.authorName, thread,
+    ])).digest("hex");
+    return this.transaction(() => {
+      const existing = this.db.prepare("SELECT * FROM claims WHERE outboxId = ? OR operation = ?")
+        .all(command.outboxId, command.idempotencyKey) as Claim[];
+      if (existing.length) {
+        const [first] = existing;
+        if (existing.length !== 1 || first.digest !== digest ||
+            first.outboxId !== command.outboxId || first.operation !== command.idempotencyKey) {
+          throw new RunnerError("Context reused a command identity with different data.");
+        }
+        return;
+      }
+      const title = command.kind === "start" ? command.title ?? "Coding task" : "";
+      const spoolId = randomUUID();
+      this.db.prepare("INSERT INTO claims VALUES (?, ?, ?, ?, ?, 'preparing', NULL, NULL, ?, ?)")
+        .run(command.outboxId, command.taskId, command.targetId, command.idempotencyKey, digest, title, spoolId);
+      return { outboxId: command.outboxId, taskId: command.taskId, targetId: command.targetId,
+        operation: command.idempotencyKey, digest, phase: "preparing", cwd: null, sessionId: null, title, spoolId };
+    });
+  }
+
+  invoke(claim: Claim, cwd: string, existing?: string) {
+    // Commit the execution boundary before spawning. Never replay a turn after this write.
+    this.db.prepare("UPDATE claims SET phase = 'invoked', cwd = ?, sessionId = ? WHERE outboxId = ?").run(cwd, existing ?? null, claim.outboxId);
+  }
+
+  session(id: string) {
+    return this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as Session | undefined;
+  }
+
+  sessions() {
+    return this.db.prepare("SELECT * FROM sessions WHERE state != 'blocked' ORDER BY updatedAt DESC, id").all() as Session[];
+  }
+
+  attach(claim: Claim, id: string, cwd: string, title: string, advertiseRunning: boolean) {
+    this.transaction(() => {
+      const session = this.session(id);
+      if (session && (session.targetId !== claim.targetId || session.cwd !== cwd)) {
+        throw new RunnerError("The native session was already bound to a different workspace.");
+      }
+      this.db.prepare("UPDATE claims SET sessionId = ? WHERE outboxId = ?").run(id, claim.outboxId);
+      this.db.prepare(`
+        INSERT INTO sessions VALUES (?, ?, ?, ?, ?, 'running')
+        ON CONFLICT (id) DO UPDATE SET state = 'running', updatedAt = excluded.updatedAt
+      `).run(id, claim.targetId, cwd, title, Date.now());
+      if (advertiseRunning) this.enqueue(claim, id, { status: "running" });
+    });
+  }
+
+  finish(claim: Claim, sessionId: string | undefined, outcome: Outcome | undefined, state?: "idle" | "blocked") {
+    this.transaction(() => {
+      const updated = this.db.prepare("UPDATE claims SET phase = 'finished' WHERE outboxId = ? AND phase != 'finished'")
+        .run(claim.outboxId);
+      if (!updated.changes) return;
+      if (sessionId && state) {
+        this.db.prepare("UPDATE sessions SET state = ?, updatedAt = ? WHERE id = ?")
+          .run(state, Date.now(), sessionId);
+      }
+      if (outcome) this.enqueue(claim, sessionId, outcome);
+    });
+  }
+
+  private enqueue(claim: Claim, sessionId: string | undefined, outcome: Outcome) {
+    const report: Report = {
+      contractVersion: version, reportId: randomUUID(), taskId: claim.taskId, outboxId: claim.outboxId,
+      externalThreadId: sessionId, ...outcome,
+    };
+    this.db.prepare("INSERT INTO reports (targetId, payload) VALUES (?, ?)").run(claim.targetId, JSON.stringify(report));
+  }
+
+  unfinished() {
+    return this.db.prepare("SELECT * FROM claims WHERE phase != 'finished'").all() as Claim[];
+  }
+
+  reports() {
+    const rows = this.db.prepare("SELECT * FROM reports ORDER BY seq").all() as {
+      seq: number; targetId: string; payload: string;
+    }[];
+    return rows.map(({ seq, targetId, payload }) => ({ seq, targetId, report: JSON.parse(payload) as Report }));
+  }
+
+  clear(seq: number) { this.db.prepare("DELETE FROM reports WHERE seq = ?").run(seq); }
+
+  hasReportFor(id: string) {
+    return Boolean(this.db.prepare("SELECT 1 FROM reports WHERE json_extract(payload, '$.externalThreadId') = ? LIMIT 1").get(id));
+  }
+}
+
+export function lock(path: string) {
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE");
+  } catch (error) {
+    db.close();
+    if ((error as { errcode?: number }).errcode === 5) return undefined;
+    throw error;
+  }
+  return () => db.close();
+}

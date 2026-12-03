@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { test } from "node:test";
+import { findBinary, launchArgs, outputDecoder, runTurn } from "../dist/adapters.js";
+import { binaries, readTape, temporary, until } from "./helpers.mjs";
+
+const id = "741eff20-e30e-4be2-a6a1-595c92a11931";
+
+test("Claude launches a reserved UUID and resumes that UUID under fail-closed sandbox settings", () => {
+  const fresh = launchArgs("claude_code", "/work tree", undefined, false, "/runner");
+  assert.match(fresh.expected, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(fresh.args.slice(0, 5), ["-p", "--output-format", "json", "--session-id", fresh.expected]);
+  const resumed = launchArgs("claude_code", "/work tree", id, false, "/runner");
+  assert.equal(resumed.expected, id);
+  assert.deepEqual(resumed.args.slice(3, 5), ["--resume", id]);
+  assert.ok(resumed.args.includes("--restricted"));
+  const settings = JSON.parse(resumed.args[resumed.args.indexOf("--settings") + 1]);
+  assert.equal(settings.sandbox.failIfUnavailable, true);
+  assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
+  assert.ok(settings.sandbox.filesystem.denyRead.includes("/runner/secrets"));
+  assert.ok(!resumed.args.includes("--dangerously-skip-permissions"));
+  assert.ok(launchArgs("claude_code", "/work tree", id, true, "/runner").args.includes("--dangerously-skip-permissions"));
+});
+
+test("Codex starts and resumes in the original directory with workspace-write and no approvals", () => {
+  const fresh = launchArgs("codex", "/work tree", undefined, false, "/runner");
+  assert.deepEqual(fresh.args.slice(0, 5), ["-a", "never", "exec", "-C", "/work tree"]);
+  assert.ok(fresh.args.some(arg => arg.startsWith('permissions.context_runner={extends=":workspace"')));
+  assert.ok(fresh.args.some(arg => arg.includes('"/runner/secrets"="deny"')));
+  assert.deepEqual(fresh.args.slice(-2), ["--json", "-"]);
+  const resumed = launchArgs("codex", "/work tree", id, false, "/runner");
+  assert.deepEqual(resumed.args.slice(-4), ["resume", "--json", id, "-"]);
+  assert.ok(!resumed.args.includes("--dangerously-bypass-approvals-and-sandbox"));
+  assert.ok(launchArgs("codex", "/work tree", id, true, "/runner").args.includes("--dangerously-bypass-approvals-and-sandbox"));
+  assert.throws(() => launchArgs("codex", "/work tree", "--last", false, "/runner"), /invalid/);
+});
+
+test("Codex JSONL accepts split records and requires completion and the expected session ID", () => {
+  const sessions = [], results = [];
+  const decoder = outputDecoder("codex", id, { session: value => sessions.push(value), result: value => results.push(value) });
+  decoder.push('{"type":"thread.started","thread_id":');
+  decoder.push(JSON.stringify(id) + '}\n{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}\n');
+  assert.deepEqual(sessions, [id]);
+  assert.deepEqual(results, []);
+  decoder.push('{"type":"turn.completed"}\n');
+  assert.equal(decoder.end().finished, true);
+  assert.equal(results[0].summary, "Done");
+});
+
+for (const kind of ["claude_code", "codex"]) {
+  test(`${kind} runs real subprocesses, preserves literal stdin, resumes, and surfaces failures and PR links`, async t => {
+    const root = await temporary(t);
+    const shim = await binaries(root);
+    const binary = await findBinary(kind, shim.path);
+    const calls = [];
+    const prompt = "--model injected $(touch /tmp/runner-injected) https://github.com/fixture/project/pull/24";
+    const turn = async (text, sessionId) => {
+      const outcome = {};
+      await runTurn({
+        kind, binary, cwd: root, stateRoot: root, spool: join(root, randomUUID()), prompt: text,
+        fullAccess: false, path: shim.path, signal: AbortSignal.timeout(4000), sessionId,
+        session: value => { outcome.id = value; }, result: value => { outcome.result = value; },
+      });
+      calls.push(outcome);
+      return outcome;
+    };
+    const fresh = await turn(prompt);
+    const resumed = await turn("follow-up", fresh.id);
+    const failed = await turn("failure", fresh.id);
+    const tape = await readTape(shim.tape);
+    assert.equal(tape.length, 3);
+    assert.equal(tape[0].input, prompt);
+    assert.ok(!tape[0].args.includes(prompt));
+    assert.equal(tape[1].resume, true);
+    assert.equal(tape[1].cwd, root);
+    assert.ok(calls.every(call => call.id === fresh.id));
+    assert.equal(fresh.result.status, "pr_opened");
+    assert.equal(fresh.result.prUrl, "https://github.com/fixture/project/pull/24");
+    assert.equal(resumed.result.status, "idle");
+    assert.equal(failed.result.status, "failed");
+    assert.match(failed.result.summary, /Synthetic .* error/);
+  });
+}
+
+test("the subprocess timeout and explicit abort both stop a hanging turn", async t => {
+  const root = await temporary(t);
+  const shim = await binaries(root);
+  const binary = await findBinary("codex", shim.path);
+  const common = {
+    kind: "codex", binary, path: shim.path, cwd: root, stateRoot: root,
+    prompt: "hang", fullAccess: false, session() {}, result() { assert.fail("unexpected result"); },
+  };
+  await assert.rejects(runTurn({ ...common, spool: join(root, "timeout"), signal: new AbortController().signal, timeoutMs: 500 }),
+    /time limit/);
+  const controller = new AbortController();
+  const baseline = (await readTape(shim.tape)).length;
+  const turning = assert.rejects(runTurn({ ...common, spool: join(root, "cancel"), signal: controller.signal }),
+    /cancelled by test/);
+  try {
+    await until(async () => (await readTape(shim.tape)).length > baseline);
+  } finally {
+    controller.abort(new Error("cancelled by test"));
+    await turning;
+  }
+});
+
+test("a mismatched native ID fails closed and missing binaries report a clear error", async t => {
+  const root = await temporary(t);
+  const shim = await binaries(root);
+  await assert.rejects(findBinary("claude_code", root), /Install Claude Code/);
+  const binary = await findBinary("codex", shim.path);
+  await assert.rejects(runTurn({
+    kind: "codex", binary, cwd: root, stateRoot: root, spool: join(root, "mismatch"),
+    fullAccess: false, path: shim.path, signal: AbortSignal.timeout(3000),
+    sessionId: id, prompt: "wrong session", session() { assert.fail(); }, result() { assert.fail(); },
+  }), /expected session/);
+});

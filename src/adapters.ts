@@ -1,0 +1,263 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { access, readFile, stat } from "node:fs/promises";
+import { closeSync, constants, openSync, fstatSync, fsyncSync, readSync } from "node:fs";
+import { delimiter, isAbsolute, join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { record, RunnerError, type RunnerKind, type Report } from "./protocol.js";
+
+type Outcome = Pick<Report, "status" | "summary" | "prUrl">;
+type DecoderCallbacks = { session: (id: string) => void; result: (outcome: Outcome) => void };
+type TurnOptions = {
+  kind: RunnerKind;
+  cwd: string;
+  binary: string;
+  prompt: string;
+  sessionId?: string;
+  fullAccess: boolean;
+  stateRoot: string;
+  path: string;
+  spool: string;
+  signal: AbortSignal;
+  timeoutMs?: number;
+} & DecoderCallbacks;
+
+const names: Record<RunnerKind, string> = { claude_code: "claude", codex: "codex" };
+const namesForPeople: Record<RunnerKind, string> = { claude_code: "Claude Code", codex: "Codex" };
+export const label = (kind: RunnerKind) => namesForPeople[kind];
+const nativeId = (value: unknown): value is string => typeof value === "string" &&
+  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+const prPattern = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/])/u;
+const maxOutput = 4 * 1024 * 1024;
+
+export async function findBinary(kind: RunnerKind, path: string) {
+  const binary = names[kind];
+  for (const dir of path.split(delimiter).filter(isAbsolute)) {
+    const file = join(dir, binary);
+    if (await access(file, constants.X_OK).then(async () => (await stat(file)).isFile()).catch(() => false)) return file;
+  }
+  throw new RunnerError(`Install ${label(kind)} and make ${binary} available on the runner's PATH.`);
+}
+
+export function launchArgs(
+  kind: RunnerKind, cwd: string, sessionId: string | undefined, fullAccess: boolean, stateRoot: string,
+) {
+  if (sessionId && !nativeId(sessionId)) throw new RunnerError("The native session ID is invalid.");
+  const privatePaths = ["secrets", "spool", "journal.sqlite*"].map(name => join(stateRoot, name));
+  if (kind === "claude_code") {
+    const expected = sessionId ?? randomUUID();
+    const safe = {
+      disableAllHooks: true,
+      sandbox: {
+        enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false,
+        filesystem: { denyRead: privatePaths, denyWrite: privatePaths },
+      },
+    };
+    return {
+      expected,
+      args: ["-p", "--output-format", "json", sessionId ? "--resume" : "--session-id", expected,
+        ...(fullAccess ? ["--dangerously-skip-permissions"] : [
+          "--restricted", "--tools", "Bash,Read,Edit,Write,Glob,Grep",
+          "--strict-mcp-config", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+          "--settings", JSON.stringify(safe),
+        ])],
+    };
+  }
+  const denyRead = privatePaths.map(path => JSON.stringify(path) + '="deny"').join(", ");
+  const permissions = 'permissions.context_runner={extends=":workspace",network={enabled=false},filesystem={' + denyRead + '}}';
+  const mode = fullAccess ? ["--dangerously-bypass-approvals-and-sandbox"] : [
+    "-c", 'default_permissions="context_runner"', "-c", permissions,
+  ];
+  return {
+    expected: sessionId,
+    // Resume inherits -C and -s from exec. The message is read from stdin in both paths.
+    args: [...(fullAccess ? [] : ["-a", "never"]), "exec", "-C", cwd, ...mode, "--skip-git-repo-check",
+      ...(sessionId ? ["resume", "--json", sessionId, "-"] : ["--json", "-"])],
+  };
+}
+
+function parseJson(text: string) {
+  try { return record(JSON.parse(text)); } catch { return {}; }
+}
+
+function summaryText(text: unknown, fallback?: string) {
+  if (typeof text !== "string") return fallback;
+  const value = text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim().slice(0, 3800).trimEnd();
+  return value || fallback;
+}
+
+function success(text: string | undefined): Outcome {
+  const prUrl = text?.match(prPattern)?.[0];
+  return { status: prUrl ? "pr_opened" : "idle", summary: text ?? "The coding turn finished.", prUrl };
+}
+
+export function outputDecoder(kind: RunnerKind, expected: string | undefined, callbacks: DecoderCallbacks) {
+  let observed: string | undefined;
+  let finished = false;
+  let buffer = "";
+  let text: string | undefined;
+  let failure: string | undefined;
+  function attach(id: unknown) {
+    if (!nativeId(id) || (expected && id !== expected) || (observed && id !== observed)) {
+      throw new RunnerError("The native CLI did not confirm the expected session.");
+    }
+    if (!observed) callbacks.session(id);
+    observed = id;
+  }
+  function finish(outcome: Outcome) {
+    callbacks.result(outcome);
+    finished = true;
+  }
+  function event(line: string) {
+    if (finished) return;
+    const event = parseJson(line);
+    if (event.type === "thread.started") attach(event.thread_id);
+    if (event.type === "item.completed") {
+      const item = record(event.item);
+      if (item.type === "agent_message") text = summaryText(item.text) ?? text;
+    }
+    if (event.type === "error") failure = summaryText(event.message);
+    if (event.type === "turn.failed") {
+      finish({ status: "failed", summary: summaryText(record(event.error).message, failure ?? "Codex could not complete the turn.") });
+    }
+    if (event.type === "turn.completed") {
+      if (!observed) throw new RunnerError("Codex finished without confirming a native session ID.");
+      finish(success(text));
+    }
+  }
+
+  return {
+    push(chunk: string) {
+      if (finished) return;
+      buffer += chunk;
+      if (buffer.length > maxOutput) throw new RunnerError("The native CLI exceeded the structured output limit.");
+      if (kind === "claude_code") {
+        const data = parseJson(buffer);
+        if (data.type !== "result") return;
+        const failed = data.is_error === true || data.subtype !== "success";
+        if (data.session_id !== undefined || !failed) attach(data.session_id);
+        const errors = Array.isArray(data.errors) ? data.errors.filter(error => typeof error === "string").join("\n") : undefined;
+        const outcome = failed
+          ? { status: "failed" as const, summary: summaryText(errors || data.result, "Claude Code could not complete the turn.") }
+          : success(summaryText(data.result));
+        finish(outcome);
+        return;
+      }
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) event(line);
+    },
+    end() {
+      if (kind === "codex" && buffer.trim()) event(buffer);
+      return { finished, failure };
+    },
+  };
+}
+
+export async function runTurn(options: TurnOptions): Promise<void> {
+  const { args, expected } = launchArgs(options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot);
+  options.signal.throwIfAborted();
+  let observed = false;
+  const session = (id: string) => {
+    if (observed) return;
+    options.session(id);
+    observed = true;
+  };
+  const output = outputDecoder(options.kind, expected, { ...options, session });
+  const file = openSync(options.spool, "wx+", 0o600);
+  try {
+    await supervise({ ...options, session }, args, file, output, expected);
+  } finally {
+    closeSync(file);
+  }
+}
+
+export async function recoverOutput(kind: RunnerKind, spool: string, callbacks: DecoderCallbacks) {
+  const info = await stat(spool).catch(() => undefined);
+  if (!info || info.size > maxOutput) return;
+  const output = outputDecoder(kind, undefined, callbacks);
+  output.push(await readFile(spool, "utf8"));
+  return output.end();
+}
+
+async function supervise(
+  options: TurnOptions, args: string[], file: number, output: ReturnType<typeof outputDecoder>, expected?: string,
+) {
+  await new Promise<void>((resolve, reject) => {
+    const env = { ...process.env, PATH: options.path };
+    // Nested-provider and Git routing variables describe the caller, not the approved project.
+    delete (env as NodeJS.ProcessEnv).CLAUDECODE;
+    delete (env as NodeJS.ProcessEnv).CLAUDE_CODE_ENTRYPOINT;
+    for (const key of Object.keys(env)) if (key.startsWith("GIT_") || key.startsWith("CONTEXT_RUNNER_")) {
+      delete (env as NodeJS.ProcessEnv)[key];
+    }
+    const ownGroup = process.platform !== "darwin";
+    const child = spawn(options.binary, args, {
+      cwd: options.cwd, env, stdio: ["pipe", file, "ignore"], detached: ownGroup,
+    });
+    let error: unknown;
+    let force: NodeJS.Timeout | undefined;
+    const signalGroup = (signal: NodeJS.Signals) => {
+      if (child.pid) {
+        // On macOS the CLI stays in the LaunchAgent's group so launchd cleans it up if the service exits.
+        try { if (ownGroup) process.kill(-child.pid, signal); else child.kill(signal); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
+    };
+    const stop = (reason: unknown) => {
+      if (error) return;
+      error = reason;
+      signalGroup("SIGTERM");
+      force = setTimeout(() => signalGroup("SIGKILL"), 2500);
+    };
+    const aborted = () => stop(options.signal.reason ?? new RunnerError("The coding turn was stopped."));
+    const timer = setTimeout(() => stop(new RunnerError("The coding turn exceeded its time limit.")), options.timeoutMs ?? 3_600_000);
+    options.signal.addEventListener("abort", aborted, { once: true });
+    if (options.signal.aborted) aborted();
+    // Native stdout writes into the spool even if the service dies before decoding it.
+    const decoder = new StringDecoder("utf8");
+    const buffer = Buffer.allocUnsafe(32 * 1024);
+    let offset = 0;
+    const readOutput = () => {
+      const length = fstatSync(file).size;
+      if (length > maxOutput) throw new RunnerError("The native CLI exceeded the structured output limit.");
+      if (length <= offset) return;
+      fsyncSync(file);
+      while (offset < length) {
+        const count = readSync(file, buffer, 0, Math.min(length - offset, buffer.length), offset);
+        if (!count) break;
+        offset += count;
+        output.push(decoder.write(buffer.subarray(0, count)));
+      }
+    };
+    const reader = setInterval(() => {
+      if (error) return;
+      try { readOutput(); } catch (failure) { stop(failure); }
+    }, 75);
+    if (options.kind === "claude_code" && expected) child.once("spawn", () => {
+      if (error) return;
+      try { options.session(expected); } catch (failure) { stop(failure); }
+    });
+    child.once("error", () => stop(new RunnerError(`Could not start ${label(options.kind)} in the approved workspace.`)));
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(options.prompt);
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      clearInterval(reader);
+      if (force) clearTimeout(force);
+      // A CLI can exit with descendants still alive after SIGTERM.
+      if (error) signalGroup("SIGKILL");
+      options.signal.removeEventListener("abort", aborted);
+      try {
+        if (error) throw error;
+        readOutput();
+        output.push(decoder.end());
+        const { finished, failure } = output.end();
+        if (!finished) throw new RunnerError(failure ??
+          `${label(options.kind)} exited without a structured result (${signal ?? code ?? "unknown status"}).`);
+        resolve();
+      } catch (failure) { reject(failure); }
+    });
+  });
+}

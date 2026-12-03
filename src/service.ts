@@ -1,0 +1,177 @@
+import { execFile, spawn } from "node:child_process";
+import { chmod, cp, lstat, mkdir, readFile, rename } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { RunnerError } from "./protocol.js";
+import { missing, privateDirectory, removeFile, writeAtomic } from "./secrets.js";
+import type { Paths } from "./state.js";
+
+export type System = "linux" | "darwin";
+type Result = { ok: boolean; stdout: string };
+export type Run = (program: string, args: string[]) => Promise<Result>;
+
+const exec = promisify(execFile);
+const systemRun: Run = async (program, args) => {
+  try {
+    const output = await exec(program, args, { timeout: 15_000, maxBuffer: 64 * 1024 });
+    return { ok: true, stdout: output.stdout };
+  } catch (failure) {
+    return { ok: false, stdout: (failure as { stdout?: string }).stdout ?? "" };
+  }
+};
+
+function xml(text: string) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&apos;");
+}
+
+function systemdArg(text: string) {
+  // systemd expands specifiers and variables even though ExecStart does not use a shell.
+  return JSON.stringify(text.replaceAll("%", "%%").replaceAll("$", () => "$$"));
+}
+
+export class Service {
+  readonly name: string;
+  readonly file: string;
+  private readonly domain: string;
+
+  constructor(
+    readonly platform: System,
+    readonly id: string,
+    private paths: Paths,
+    private node = process.execPath,
+    private run: Run = systemRun,
+    home = homedir(),
+    uid = process.getuid?.(),
+  ) {
+    if (!/^[a-f0-9]{20}$/.test(id)) throw new RunnerError("Invalid local service ID.");
+    this.domain = `gui/${uid}`;
+    this.name = platform === "linux" ? `context-runner-${id}.service` : `build.context.runner.${id}`;
+    this.file = platform === "linux" ? join(home, ".config", "systemd", "user", this.name) :
+      join(home, "Library", "LaunchAgents", this.name + ".plist");
+  }
+
+  render() {
+    const args = [this.node, this.paths.launcher, "_service", this.paths.root, this.id];
+    if (this.platform === "linux") {
+      return [
+        "[Unit]", "Description=Context coding runner", "StartLimitIntervalSec=0", "",
+        "[Service]", "Type=simple", "UMask=0077", "Restart=always", "RestartSec=5", "TimeoutStopSec=12", "KillMode=control-group",
+        "ExecStart=" + args.map(systemdArg).join(" "), "", "[Install]", "WantedBy=default.target", "",
+      ].join("\n");
+    }
+    return [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0"><dict>',
+      `<key>Label</key><string>${this.name}</string>`,
+      "<key>ProgramArguments</key><array>", ...args.map(arg => `<string>${xml(arg)}</string>`), "</array>",
+      "<key>RunAtLoad</key><true/>", "<key>KeepAlive</key><true/>", "<key>ThrottleInterval</key><integer>5</integer>",
+      "<key>AbandonProcessGroup</key><false/>",
+      "<key>Umask</key><integer>63</integer>",
+      `<key>StandardOutPath</key><string>${xml(this.paths.logs)}</string>`,
+      `<key>StandardErrorPath</key><string>${xml(this.paths.logs)}</string>`,
+      "</dict></plist>", "",
+    ].join("\n");
+  }
+
+  private systemctl(...args: string[]) { return this.run("systemctl", ["--user", ...args]); }
+  private launchctl(...args: string[]) { return this.run("/bin/launchctl", args); }
+
+  async install() {
+    // Preserve OS ownership/mode conventions for the platform's service directory.
+    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+    if (await lstat(this.file).then(() => true, error => { if (!missing(error)) throw error; return false; })) {
+      throw new RunnerError("The runner service file already exists.");
+    }
+    await writeAtomic(this.file, this.render());
+    if (this.platform === "linux") {
+      if ((await this.systemctl("daemon-reload")).ok && (await this.systemctl("enable", "--now", this.name)).ok) return;
+      throw new RunnerError("Could not start the systemd user service. Run systemctl --user status and check that a user session is available.");
+    }
+    if (!(await this.launchctl("bootstrap", this.domain, this.file)).ok) {
+      throw new RunnerError("Could not start the macOS LaunchAgent. Run connect in a signed-in macOS desktop session.");
+    }
+  }
+
+  async enabled() {
+    if (this.platform === "darwin") {
+      const result = await this.launchctl("print", `${this.domain}/${this.name}`);
+      return result.ok;
+    }
+    return (await this.systemctl("is-enabled", this.name)).ok;
+  }
+
+  async running() {
+    if (this.platform === "linux") return (await this.systemctl("is-active", this.name)).ok;
+    const result = await this.launchctl("print", `${this.domain}/${this.name}`);
+    return result.ok && /state = running/.test(result.stdout);
+  }
+
+  async uninstall() {
+    if (this.platform === "linux") {
+      await this.systemctl("disable", "--now", this.name);
+      if (await this.running() || await this.enabled()) {
+        throw new RunnerError("The systemd user service could not be stopped and disabled. Run disconnect again.");
+      }
+      await removeFile(this.file);
+      if (!(await this.systemctl("daemon-reload")).ok) {
+        throw new RunnerError("systemd could not reload its user units. Run disconnect again.");
+      }
+      return;
+    }
+    await this.launchctl("bootout", `${this.domain}/${this.name}`);
+    if (await this.enabled()) throw new RunnerError("The macOS LaunchAgent could not be stopped. Run disconnect again.");
+    await removeFile(this.file);
+  }
+
+  async wake() {
+    if (this.platform === "linux") await this.systemctl("kill", "--kill-whom=main", "--signal=HUP", this.name);
+    else await this.launchctl("kill", "SIGHUP", `${this.domain}/${this.name}`);
+  }
+
+  async linger() {
+    if (this.platform !== "linux") return true;
+    const result = await this.run("loginctl", ["show-user", String(process.getuid?.()), "--property=Linger", "--value"]);
+    return result.ok && result.stdout.trim() === "yes";
+  }
+
+  async logs() {
+    if (this.platform === "linux") {
+      const child = spawn("journalctl", ["--user", "--unit", this.name, "--lines", "80", "--no-pager"],
+        { stdio: "inherit" });
+      const code = await new Promise<number | null>((ok, no) => { child.once("error", no); child.once("close", ok); });
+      if (code) throw new RunnerError("Could not read the runner's systemd journal.");
+    } else {
+      const file = await readFile(this.paths.logs, "utf8").catch(error => { if (!missing(error)) throw error; return ""; });
+      console.log(file.trimEnd().split("\n").slice(-80).join("\n") || "No runner logs yet.");
+    }
+  }
+}
+
+export function system() {
+  if (process.platform !== "linux" && process.platform !== "darwin") {
+    throw new RunnerError("The background runner supports Linux and macOS.");
+  }
+  if (process.platform === "linux" && !process.env.XDG_RUNTIME_DIR && process.getuid) {
+    process.env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
+  }
+  return process.platform;
+}
+
+export async function installLauncher(paths: Paths) {
+  const from = dirname(fileURLToPath(import.meta.url));
+  const manifest = JSON.parse(await readFile(join(from, "..", "package.json"), "utf8")) as { version: string };
+  if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(manifest.version)) throw new RunnerError("The runner package version is invalid.");
+  const release = join(paths.installed, manifest.version);
+  await privateDirectory(paths.installed, true);
+  const temporary = release + ".installing";
+  await mkdir(temporary, { mode: 0o700 });
+  await cp(from, join(temporary, "dist"), { recursive: true });
+  await writeAtomic(join(temporary, "package.json"), JSON.stringify({ type: "module", version: manifest.version }));
+  await rename(temporary, release);
+  await writeAtomic(paths.launcher, `#!/usr/bin/env node\nimport "./installed/${manifest.version}/dist/cli.js";\n`);
+  await chmod(paths.launcher, 0o700);
+}

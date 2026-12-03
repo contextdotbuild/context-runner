@@ -1,0 +1,32 @@
+{
+  "name": "@contextbuild/runner",
+  "version": "0.1.0",
+  "description": "Persistent Context runner for Claude Code and Codex",
+  "type": "module",
+  "bin": {
+    "context-runner": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "prepack": "tsc",
+    "verify:task": "node scripts/quality/verify.mjs",
+    "coverage:task": "node scripts/quality/semantic.mjs coverage",
+    "mutation:task": "node scripts/quality/semantic.mjs mutation",
+    "pretest": "node ./node_modules/typescript/bin/tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3",
+    "tsx": "4.23.13",
+    "c8": "12.0.0",
+    "@stryker-mutator/core": "10.0.0"
+  }
+}

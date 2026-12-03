@@ -1,0 +1,56 @@
+import { homedir } from "node:os";
+import { resolve, join } from "node:path";
+import { bounded, record, RunnerError, type RunnerKind } from "./protocol.js";
+import { privateDirectory, readPrivate, Secrets, writeAtomic } from "./secrets.js";
+import type { Project } from "./projects.js";
+
+export type Config = {
+  id: string;
+  kind: RunnerKind;
+  name: string;
+  path: string;
+  fullAccess: boolean;
+  projects: Project[];
+  disconnecting?: true;
+};
+
+export function statePaths(root = resolve(process.env.CONTEXT_RUNNER_HOME ?? join(homedir(), ".context-runner"))) {
+  return {
+    root, config: join(root, "config.json"), status: join(root, "status.json"),
+    managementLock: join(root, "management.lock"), serviceLock: join(root, "service.lock"),
+    journal: join(root, "journal.sqlite"), launcher: join(root, "launch.mjs"),
+    spool: join(root, "spool"), installed: join(root, "installed"),
+    worktrees: root + "-worktrees", logs: join(root, "runner.log"),
+    secrets: new Secrets(join(root, "secrets")),
+  };
+}
+export type Paths = ReturnType<typeof statePaths>;
+
+export async function readConfig(paths: Paths): Promise<Config | undefined> {
+  if (!await privateDirectory(paths.root, false)) return undefined;
+  const raw = await readPrivate(paths.config);
+  if (!raw) return undefined;
+  const config = record(JSON.parse(raw));
+  if (typeof config.id !== "string" || !/^[0-9a-f]{20}$/.test(config.id) ||
+      (config.kind !== "codex" && config.kind !== "claude_code") ||
+      !bounded(config.name) || typeof config.path !== "string" || typeof config.fullAccess !== "boolean" ||
+      !Array.isArray(config.projects) || config.projects.some(project => !bounded(project?.id) ||
+        !bounded(project?.name) || typeof project?.path !== "string" || typeof project.git !== "boolean")) {
+    throw new RunnerError("The local runner configuration is invalid.");
+  }
+  return config as Config;
+}
+
+export function saveConfig(paths: Paths, config: Config) {
+  return writeAtomic(paths.config, JSON.stringify(config));
+}
+
+export type Health = {
+  id: string; pid: number; mode: "service" | "foreground";
+  checkedAt?: number; connectionId?: string; error?: string;
+};
+
+export async function readHealth(paths: Paths): Promise<Health | undefined> {
+  const raw = await readPrivate(paths.status);
+  return raw ? JSON.parse(raw) as Health : undefined;
+}

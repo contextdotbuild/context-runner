@@ -1,0 +1,268 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { readdir, rm, rmdir } from "node:fs/promises";
+import { delimiter, isAbsolute, resolve } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { findBinary, label } from "./adapters.js";
+import { lock } from "./journal.js";
+import { authorize, loadConnection, production, revoke, runnerEndpoint, staging } from "./oauth.js";
+import { project, pruneWorktrees } from "./projects.js";
+import { bounded, RunnerError, targetLimit, type RunnerKind } from "./protocol.js";
+import { run } from "./runner.js";
+import { missing, privateDirectory, removeFile } from "./secrets.js";
+import { installLauncher, Service, system } from "./service.js";
+import { readConfig, readHealth, saveConfig, statePaths, type Config, type Paths } from "./state.js";
+
+const usage = `Connect once and run coding tasks from Context.
+
+  context-runner connect <claude|codex> [--project <dir>...] [--name <label>]
+                         [--url <mcp-runner-url> | --staging] [--full-access]
+  context-runner status
+  context-runner add-project <dir>
+  context-runner remove-project <dir>
+  context-runner logs
+  context-runner run --foreground
+  context-runner disconnect`;
+
+const controller = new AbortController();
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => controller.abort());
+
+function browser(url: string) {
+  console.log("Authorize the runner in your browser. If it does not open, open this URL:\n" + url);
+  const child = spawn(process.platform === "darwin" ? "/usr/bin/open" : "xdg-open", [url], { stdio: "ignore", detached: true });
+  child.on("error", () => undefined);
+  child.unref();
+}
+
+async function management<T>(paths: Paths, job: () => Promise<T>) {
+  await privateDirectory(paths.root, true);
+  const unlock = lock(paths.managementLock);
+  if (!unlock) throw new RunnerError("Another Context runner setup or configuration change is in progress.");
+  try { return await job(); } finally {
+    try {
+      if (!await readConfig(paths)) await cleanupEmptyRoot(paths);
+    } finally {
+      unlock();
+    }
+  }
+}
+
+async function cleanupEmptyRoot(paths: Paths) {
+  await removeFile(paths.managementLock);
+  await rmdir(paths.root).catch(error => {
+    if (!missing(error) && error.code !== "ENOTEMPTY") throw error;
+  });
+}
+
+function service(paths: Paths, config: Config) {
+  return new Service(system(), config.id, paths);
+}
+
+async function clearInstallation(paths: Paths, config: Config) {
+  await saveConfig(paths, { ...config, disconnecting: true });
+  let stopError: unknown;
+  try { await service(paths, config).uninstall(); } catch (error) { stopError = error; }
+  let unlock: (() => void) | undefined;
+  for (let attempt = 0; !unlock && attempt < 60; attempt++) {
+    unlock = lock(paths.serviceLock);
+    if (!unlock) await wait(250);
+  }
+  if (!unlock) throw new RunnerError("The runner is still stopping. Run disconnect again.");
+  try {
+    let revoked = false;
+    const raw = await paths.secrets.read();
+    try {
+      if (raw) revoked = await revoke(fetch, loadConnection(raw), AbortSignal.timeout(5000));
+    } catch { /* Local disconnect remains effective if the server cannot be reached. */ }
+    await paths.secrets.clear();
+    if (stopError) throw stopError;
+    const preserved = await pruneWorktrees(paths.worktrees);
+    for (const path of [paths.launcher, paths.journal, paths.journal + "-wal", paths.journal + "-shm", paths.status, paths.logs]) {
+      await removeFile(path);
+    }
+    for (const directory of [paths.installed, paths.spool]) await rm(directory, { recursive: true, force: true });
+    await rmdir(resolve(paths.root, "secrets")).catch(error => { if (!missing(error)) throw error; });
+    for (const entry of await readdir(paths.root)) {
+      if (/^(config\.json|status\.json|launch\.mjs)\.[a-f0-9-]{36}\.tmp$/.test(entry)) {
+        await removeFile(resolve(paths.root, entry));
+      }
+    }
+    await removeFile(paths.config);
+    return { revoked, preserved, hadAuthorization: Boolean(raw) };
+  } finally {
+    unlock();
+    await removeFile(paths.serviceLock);
+  }
+}
+
+function executablePath() {
+  const platformPath = process.platform === "darwin" ? "/usr/bin:/bin:/usr/sbin:/sbin" : "/usr/local/bin:/usr/bin:/bin";
+  return [...new Set([process.env.PATH ?? "", platformPath].join(delimiter).split(delimiter).filter(isAbsolute))].join(delimiter);
+}
+
+async function connect(paths: Paths, args: string[]) {
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: {
+      project: { type: "string", multiple: true }, name: { type: "string" },
+      url: { type: "string" }, staging: { type: "boolean" }, "full-access": { type: "boolean" },
+    },
+  });
+  if (positionals.length !== 1 || !["claude", "codex"].includes(positionals[0])) throw new RunnerError("Choose claude or codex.");
+  if (values.url && values.staging) throw new RunnerError("Choose either --url or --staging.");
+  const kind: RunnerKind = positionals[0] === "claude" ? "claude_code" : "codex";
+  const name = (values.name ?? label(kind)).trim();
+  if (!bounded(name)) throw new RunnerError("Use a runner name between 1 and 256 characters.");
+  const url = runnerEndpoint(values.url ?? (values.staging ? staging : production));
+  const path = executablePath();
+  system();
+  await findBinary(kind, path);
+  const projects = [...new Map((await Promise.all((values.project ?? [process.cwd()]).map(project)))
+    .map(item => [item.id, item])).values()];
+  for (const item of projects) checkProjectScope(paths, item.path);
+  if (projects.length > targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
+  const config: Config = { id: randomBytes(10).toString("hex"), kind, name, path, projects,
+    fullAccess: values["full-access"] ?? false };
+  await management(paths, async () => {
+    if (await readConfig(paths)) throw new RunnerError("A runner is already configured. Use add-project to share another project.");
+    console.log(`Sharing project names and runner session titles for ${projects.map(item => item.path).join(", ")}.`);
+    if (config.fullAccess) console.log(`${label(kind)} will have full access to this user account's files and commands.`);
+    const connection = await authorize(fetch, url, name, browser, controller.signal);
+    const manager = service(paths, config);
+    try {
+      await saveConfig(paths, config);
+      await paths.secrets.write(JSON.stringify(connection));
+      await installLauncher(paths);
+      await manager.install();
+      const deadline = Date.now() + 45_000;
+      let checked = false;
+      while (Date.now() < deadline && !controller.signal.aborted) {
+        const health = await readHealth(paths);
+        if (health?.id === config.id && health.mode === "service" && health.checkedAt && !health.error &&
+            await manager.running()) {
+          checked = true;
+          break;
+        }
+        await wait(250);
+      }
+      if (!checked) {
+        const health = await readHealth(paths);
+        throw new RunnerError(health?.error ? `The background runner could not check in. ${health.error}` :
+          "The background service did not check in with Context.");
+      }
+    } catch (error) {
+      if (await readConfig(paths)) await clearInstallation(paths, config);
+      else await revoke(fetch, connection, AbortSignal.timeout(5000)).catch(() => false);
+      throw error;
+    }
+    console.log(`${label(kind)} is connected. The background service checked in with Context. You can close this terminal.`);
+    if (!await manager.linger()) {
+      console.log("To keep the runner available after logging out and across reboot, run loginctl enable-linger.");
+    }
+  });
+}
+
+function checkProjectScope(paths: Paths, selected: string) {
+  for (const privatePath of [paths.root, paths.worktrees]) {
+    if (privatePath === selected || privatePath.startsWith(selected + "/") || selected.startsWith(privatePath + "/")) {
+      throw new RunnerError("Choose a project directory separate from the runner's local storage.");
+    }
+  }
+}
+
+async function changeProject(paths: Paths, action: "add-project" | "remove-project", dir: string) {
+  await management(paths, async () => {
+    const config = await requiredConfig(paths);
+    const selected = await project(dir).catch(error => {
+      if (action === "remove-project") return config.projects.find(item => item.path === resolve(dir));
+      throw error;
+    });
+    if (!selected) throw new RunnerError("That project is not shared with Context.");
+    const existing = config.projects.find(item => item.id === selected.id);
+    if (action === "add-project") {
+      checkProjectScope(paths, selected.path);
+      if (existing) {
+        console.log(`Already sharing ${existing.path}.`);
+        return;
+      }
+      if (config.projects.length >= targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
+      config.projects.push(selected);
+    } else {
+      if (!existing) throw new RunnerError("That project is not shared with Context.");
+      config.projects = config.projects.filter(item => item.id !== selected.id);
+    }
+    await saveConfig(paths, config);
+    await service(paths, config).wake();
+    console.log(`${action === "add-project" ? "Sharing" : "Stopped sharing"} ${selected.path}.`);
+  });
+}
+
+async function requiredConfig(paths: Paths) {
+  const config = await readConfig(paths);
+  if (!config) throw new RunnerError("Run context-runner connect first.");
+  if (config.disconnecting) throw new RunnerError("Finish removing the runner with context-runner disconnect.");
+  return config;
+}
+
+async function main([command, ...args]: string[]) {
+  if (!command || command === "--help" || command === "-h" || args[0] === "--help") {
+    console.log(usage);
+    return;
+  }
+  if (command === "_service") {
+    const installed = statePaths(resolve(args[0]));
+    const config = await readConfig(installed);
+    if (!config || config.disconnecting || config.id !== args[1]) return;
+    await run(installed, "service", config.id, controller.signal);
+    return;
+  }
+  const paths = statePaths();
+  if (command === "connect") return connect(paths, args);
+  if (command === "add-project" || command === "remove-project") {
+    if (args.length !== 1) throw new RunnerError(`Usage: context-runner ${command} <dir>`);
+    return changeProject(paths, command, args[0]);
+  }
+  if (command === "run" && args.length === 1 && args[0] === "--foreground") {
+    const config = await requiredConfig(paths);
+    await run(paths, "foreground", config.id, controller.signal);
+    return;
+  }
+  if (args.length) throw new RunnerError("Run context-runner --help for available commands.");
+  if (command === "status") {
+    const config = await readConfig(paths);
+    if (!config) { console.log("No runner connected."); return; }
+    const manager = service(paths, config);
+    const health = await readHealth(paths);
+    console.log(`${config.name} · ${label(config.kind)} · ${config.fullAccess ? "full access" : "workspace access"}`);
+    console.log(`Background service ${await manager.running() ? "running" : "stopped"} (${manager.name}).`);
+    if (health?.checkedAt) console.log(`Last Context check-in ${new Date(health.checkedAt).toISOString()}.`);
+    if (health?.error) console.log(health.error);
+    if (config.disconnecting) console.log("Disconnect is in progress.");
+    for (const item of config.projects) console.log(`  ${item.path}`);
+    return;
+  }
+  if (command === "logs") return service(paths, await requiredConfig(paths)).logs();
+  if (command === "disconnect") {
+    if (!await readConfig(paths)) { console.log("No runner connected."); return; }
+    return management(paths, async () => {
+      const config = await readConfig(paths);
+      if (!config) return;
+      const result = await clearInstallation(paths, config);
+      console.log("Runner disconnected. The background service and local authorization were removed.");
+      if (result.hadAuthorization && !result.revoked) {
+        console.log("To remove the server-side connection, disconnect it in Context Integrations.");
+      }
+      if (result.preserved) console.log(`Worktrees with local changes were kept in ${paths.worktrees}.`);
+    });
+  }
+  throw new RunnerError("Run context-runner --help for available commands.");
+}
+
+main(process.argv.slice(2)).catch(error => {
+  console.error(error instanceof RunnerError ? error.message : error instanceof Error &&
+    ["ERR_PARSE_ARGS_UNKNOWN_OPTION", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE"].includes(String((error as NodeJS.ErrnoException).code))
+    ? "Check the command options with context-runner --help." : "Context runner could not complete the command.");
+  process.exitCode = 1;
+});

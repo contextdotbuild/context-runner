@@ -74,8 +74,11 @@ export class Journal {
 
   begin(command: Command): Claim | undefined {
     const thread = command.kind === "start" ? command.title : command.externalThreadId;
+    const options = command.kind === "start" ? command.options : undefined;
     const digest = createHash("sha256").update(JSON.stringify([
       command.kind, command.taskId, command.targetId, command.text, command.workUrl, command.authorName, thread,
+      ...(options?.model || options?.reasoningLevel || options?.baseBranch
+        ? [options.model, options.reasoningLevel, options.baseBranch] : []),
     ])).digest("hex");
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT * FROM claims WHERE outboxId = ? OR operation = ?")

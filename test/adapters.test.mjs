@@ -36,6 +36,36 @@ test("Codex starts and resumes in the original directory with workspace-write an
   assert.throws(() => launchArgs("codex", "/work tree", "--last", false, "/runner"), /invalid/);
 });
 
+test("native starts pass approved model and reasoning as individual arguments", () => {
+  const model = "vendor/model@2026-12";
+  const cwd = "/work tree";
+  const path = "/runner";
+  const present = (args, flag, value) => {
+    assert.ok(args.includes(flag));
+    assert.ok(args.some((entry, index) => entry === flag && args[index + 1] === value));
+  };
+  for (const reasoningLevel of ["low", "medium", "high", "xhigh"]) {
+    const claude = launchArgs("claude_code", cwd, undefined, false, path, { model, reasoningLevel }).args;
+    present(claude, "--model", model);
+    present(claude, "--effort", reasoningLevel);
+    assert.ok(claude.includes("--restricted"));
+    const codex = launchArgs("codex", cwd, undefined, false, path, { model, reasoningLevel }).args;
+    present(codex, "-m", model);
+    present(codex, "-c", `model_reasoning_effort="${reasoningLevel}"`);
+    assert.deepEqual(codex.slice(-2), ["--json", "-"]);
+  }
+  const modelOnly = launchArgs("claude_code", cwd, undefined, false, path, { model }).args;
+  present(modelOnly, "--model", model);
+  assert.ok(!modelOnly.includes("--effort"));
+  const reasoningOnly = launchArgs("codex", cwd, undefined, false, path, { reasoningLevel: "low" }).args;
+  present(reasoningOnly, "-c", 'model_reasoning_effort="low"');
+  assert.ok(!reasoningOnly.includes("-m"));
+  assert.ok(launchArgs("claude_code", cwd, undefined, false, path, { model: "--help" }).args.includes("--model=--help"));
+  assert.ok(launchArgs("codex", cwd, undefined, false, path, { model: "--help" }).args.includes("-m=--help"));
+  assert.throws(() => launchArgs("claude_code", cwd, undefined, false, path, { reasoningLevel: "max" }),
+    /Claude Code does not support the requested reasoning level/);
+});
+
 test("Codex JSONL accepts split records and requires completion and the expected session ID", () => {
   const sessions = [], results = [];
   const decoder = outputDecoder("codex", id, { session: value => sessions.push(value), result: value => results.push(value) });

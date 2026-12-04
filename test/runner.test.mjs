@@ -6,19 +6,24 @@ import { randomUUID } from "node:crypto";
 import { Journal, lock } from "../dist/journal.js";
 import { McpClient } from "../dist/mcp.js";
 import { authorize } from "../dist/oauth.js";
-import { project } from "../dist/projects.js";
+import { project, workingDirectory } from "../dist/projects.js";
+import { parseSync } from "../dist/protocol.js";
 import { PollWake, Runner } from "../dist/runner.js";
 import { privateDirectory } from "../dist/secrets.js";
 import { saveConfig, statePaths } from "../dist/state.js";
-import { binaries, command, mock, readTape, temporary, until } from "./helpers.mjs";
+import { binaries, command, exec, mock, readTape, temporary, until } from "./helpers.mjs";
 
 const signal = () => AbortSignal.timeout(4000);
 
-async function fixture(t, withBinary = true) {
+async function fixture(t, withBinary = true, withGit = false) {
   const root = await temporary(t);
   const paths = statePaths(join(root, "state"));
   const work = join(root, "project");
   await mkdir(work);
+  if (withGit) {
+    await exec("git", ["-C", work, "init", "-b", "main"]);
+    await commit(work, "Initial main");
+  }
   await privateDirectory(paths.spool, true);
   const target = await project(work);
   const shim = withBinary ? await binaries(root) : { path: root };
@@ -33,6 +38,89 @@ async function fixture(t, withBinary = true) {
   t.after(async () => { await runner.stop("shutdown"); journal.close(); });
   return { runner, client, journal, target, paths, state, shim, config };
 }
+
+async function commit(cwd, message) {
+  await exec("git", ["-C", cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+    "commit", "--allow-empty", "-qm", message]);
+  return (await exec("git", ["-C", cwd, "rev-parse", "HEAD"])).stdout.trim();
+}
+
+test("wire starts accept only bounded model, effort and safe branch values", () => {
+  const start = command("target");
+  const parse = options => parseSync({
+    contractVersion: 1, connectionId: "fixture", disabledTargetIds: [], commands: [{ ...start, options }],
+  }, 1).commands[0];
+
+  assert.equal("options" in parse(undefined), false);
+  for (const reasoningLevel of ["low", "medium", "high", "xhigh"]) {
+    const options = { model: "provider/model@stable:1_2.9", reasoningLevel, baseBranch: "release/next-1.2" };
+    assert.deepEqual(parse(options).options, options);
+  }
+  assert.equal(parse({ model: "m".repeat(120) }).options.model.length, 120);
+  assert.equal(parse({ model: "-example" }).options.model, "-example");
+  for (const options of [null, [], "model", 0]) assert.throws(() => parse(options), /invalid coding start options/);
+  for (const model of ["", "x".repeat(121), " model", "model\n", "model;echo", null, 5]) {
+    assert.throws(() => parse({ model }), /invalid coding model/);
+  }
+  for (const reasoningLevel of ["max", "High", "", null]) {
+    assert.throws(() => parse({ reasoningLevel }), /unsupported coding reasoning level/);
+  }
+  for (const baseBranch of ["", "-main", "HEAD", "v1..v2", "/main", "main/", ".hidden", "foo/.hidden",
+    "foo//bar", "foo.lock/bar", "main.", "foo bar", "foo\n", "foo;pwd", 'foo${bar}', "foo|bar",
+    "foo&bar", "foo^", "foo~1", "foo@{1}", "foo\\bar", "x".repeat(257), null]) {
+    assert.throws(() => parse({ baseBranch }), /invalid coding base branch/);
+  }
+});
+
+test("worktrees use exact local and remote-tracking branches and refuse missing or non-Git bases", async t => {
+  const { target, paths } = await fixture(t, true, true);
+  const git = args => exec("git", ["-C", target.path, ...args]);
+  const base = (await git(["rev-parse", "HEAD"])).stdout.trim();
+  await git(["branch", "release/next"]);
+  await git(["update-ref", "refs/remotes/origin/remote-only", base]);
+  await git(["tag", "tag-only"]);
+  const main = await commit(target.path, "Main moves forward");
+  const checkout = branch => workingDirectory(target, paths.worktrees, randomUUID(), signal(), branch);
+  for (const [branch, expected] of [[undefined, main], ["release/next", base], ["remote-only", base],
+    ["refs/heads/release/next", base], ["refs/remotes/origin/remote-only", base], ["origin/remote-only", base]]) {
+    const cwd = await checkout(branch);
+    assert.notEqual(cwd, target.path);
+    assert.equal((await exec("git", ["-C", cwd, "rev-parse", "HEAD"])).stdout.trim(), expected);
+  }
+  await assert.rejects(checkout("tag-only"), /does not exist/);
+  await assert.rejects(checkout("missing"), /does not exist/);
+  await assert.rejects(workingDirectory({ ...target, git: false }, paths.worktrees, randomUUID(), signal(), "main"),
+    /Git checkout is required/);
+  assert.equal((await git(["branch", "--show-current"])).stdout.trim(), "main");
+});
+
+test("sync advertises capabilities and runs the claimed options through the adapter and worktree", async t => {
+  const { runner, journal, target, paths, state, shim } = await fixture(t, true, true);
+  const setup = await exec("git", ["-C", target.path, "rev-parse", "HEAD"]);
+  await exec("git", ["-C", target.path, "branch", "review/base"]);
+  await commit(target.path, "New head");
+  const task = command(target.id, { options: { model: "example/model", reasoningLevel: "xhigh", baseBranch: "review/base" } });
+  const missing = command(target.id, { options: { baseBranch: "missing" } });
+  state.commands.push(task, missing);
+  await runner.tick(signal());
+  await until(() => journal.reports().some(item => item.report.outboxId === task.outboxId && item.report.status === "idle") &&
+    journal.reports().some(item => item.report.outboxId === missing.outboxId && item.report.status === "failed"));
+  await runner.tick(signal());
+  for (const sync of state.syncs) {
+    assert.deepEqual(sync.runOptions, { supportsReasoningLevel: true, supportsBaseBranch: true });
+  }
+  const tape = await readTape(shim.tape);
+  assert.equal(tape.length, 1);
+  const [invocation] = tape;
+  assert.ok(invocation.cwd.startsWith(paths.worktrees + "/"));
+  assert.equal((await exec("git", ["-C", invocation.cwd, "rev-parse", "HEAD"])).stdout, setup.stdout);
+  assert.deepEqual(invocation.args.slice(invocation.args.indexOf("-m"), invocation.args.indexOf("-m") + 4),
+    ["-m", "example/model", "-c", 'model_reasoning_effort="xhigh"']);
+  const failure = state.reports.find(report => report.outboxId === missing.outboxId);
+  assert.match(failure.summary, /Git base branch "missing" does not exist/);
+  assert.equal(failure.externalThreadId, undefined);
+  assert.throws(() => journal.begin({ ...task, options: { ...task.options, model: "different" } }), /different data/);
+});
 
 test("SQLite keeps exact claim correlation and stable reports across a restart", async t => {
   const root = await temporary(t);

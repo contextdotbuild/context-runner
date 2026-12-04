@@ -1,6 +1,9 @@
 import { refresh, request, responseJson, type Connection, type Fetch } from "./oauth.js";
 import { bounded, parseSync, record, RunnerError, type Report, type Sync } from "./protocol.js";
 
+// Only pre-execution schema refusals are safe to retry without the advertisement.
+class RunnerInputInvalid extends RunnerError {}
+
 const supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const terminalReports = new Set([
   "runner_task_unavailable", "runner_report_unavailable", "runner_access_withdrawn",
@@ -58,6 +61,7 @@ export class McpClient {
   private protocol?: string;
   private id = 0;
   private pendingRotation?: Connection;
+  private retryRunOptionsAt = 0;
 
   constructor(
     private fetcher: Fetch,
@@ -104,6 +108,7 @@ export class McpClient {
       await response.body?.cancel();
       this.session = null;
       this.protocol = undefined;
+      this.retryRunOptionsAt = 0;
       await this.initialize(signal);
       return this.rpc(method, params, signal, report, false);
     }
@@ -121,6 +126,9 @@ export class McpClient {
     if (payload.jsonrpc !== "2.0" || payload.id !== id) throw new RunnerError("Context returned an invalid MCP response.");
     if (payload.error) {
       const { code } = record(payload.error);
+      if (method === "tools/call" && "name" in params && params.name === "coding_runner_sync" && code === -32602) {
+        throw new RunnerInputInvalid("Context rejected the runner request.");
+      }
       throw new RunnerError("Context rejected the MCP request.", report && [-32600, -32601, -32602].includes(Number(code)));
     }
     return payload.result;
@@ -152,6 +160,9 @@ export class McpClient {
     const detail = content.find(item => item.type === "text")?.text;
     if (result.isError === true) {
       const { code } = record(result.structuredContent);
+      if (name === "coding_runner_sync" && code === "runner_input_invalid") {
+        throw new RunnerInputInvalid("Context rejected the runner request.");
+      }
       const stopped = typeof code === "string" && accessErrors.has(code);
       const terminal = name === "coding_runner_report" && (typeof code === "string"
         ? terminalReports.has(code) : typeof detail === "string" && terminalMessages.has(detail));
@@ -167,7 +178,18 @@ export class McpClient {
   }
 
   async sync(input: Sync, signal: AbortSignal) {
-    return parseSync(await this.tool("coding_runner_sync", input, signal), input.claimLimit);
+    const { runOptions, ...legacy } = input;
+    if (runOptions && Date.now() >= this.retryRunOptionsAt) {
+      try {
+        return parseSync(await this.tool("coding_runner_sync", input, signal), input.claimLimit);
+      } catch (error) {
+        if (!(error instanceof RunnerInputInvalid)) throw error;
+        const result = parseSync(await this.tool("coding_runner_sync", legacy, signal), legacy.claimLimit);
+        this.retryRunOptionsAt = Date.now() + 5 * 60_000;
+        return result;
+      }
+    }
+    return parseSync(await this.tool("coding_runner_sync", legacy, signal), legacy.claimLimit);
   }
 
   async report(input: Report, signal: AbortSignal) {

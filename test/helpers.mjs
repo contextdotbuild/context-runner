@@ -65,7 +65,7 @@ export async function mock(t) {
   const state = {
     syncs: [], reports: [], attempts: [], commands: [], disabled: [], revoked: false,
     clients: new Map(), codes: new Map(), pkce: false, refreshes: 0, terminal: new Map(),
-    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false,
+    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false, rejectRunOptions: null,
   };
   const server = createServer(async (req, res) => {
     const origin = "http://127.0.0.1:" + server.address().port;
@@ -140,6 +140,12 @@ export async function mock(t) {
       if (params.name === "coding_runner_sync") {
         const input = params.arguments;
         state.syncs.push(input);
+        if (input.runOptions && state.rejectRunOptions === "tool") {
+          return rpc({ isError: true, structuredContent: { code: "runner_input_invalid" } });
+        }
+        if (input.runOptions && state.rejectRunOptions === "rpc") {
+          return json(200, { jsonrpc: "2.0", id, error: { code: -32602, message: "Unknown field" } });
+        }
         return rpc({ structuredContent: {
           contractVersion: 1, connectionId: "fixture-connection", runnerName: input.runnerName,
           ...(state.legacy ? {} : { disabledTargetIds: state.disabled }),

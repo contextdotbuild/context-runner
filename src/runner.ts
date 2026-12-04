@@ -110,7 +110,7 @@ export class Runner {
     const approved = new Map(config.projects.map(project => [project.id, project]));
     const workspaces = config.projects.map(({ id, name }) => ({ id, name }));
     const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces,
-      runOptions: { supportsReasoningLevel: true, supportsBaseBranch: true },
+      runOptions: { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true },
     } as const;
     const preflight = await this.transport.sync({ ...base, claimLimit: 0 }, signal);
     this.journal.bind(preflight.connectionId);

@@ -78,7 +78,7 @@ for (const refusal of ["tool", "rpc"]) {
   test(`MCP downgrades run options after a legacy ${refusal} schema refusal without dropping claims`, async t => {
     const { connection, state } = await connected(t);
     const mcp = new McpClient(fetch, connection, async () => assert.fail());
-    const runOptions = { supportsReasoningLevel: true, supportsBaseBranch: true };
+    const runOptions = { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true };
     const input = { ...syncInput, claimLimit: 1, runOptions };
     const claimed = command("target");
     state.commands.push(claimed);

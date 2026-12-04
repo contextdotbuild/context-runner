@@ -43,7 +43,7 @@ export type Sync = {
   workspaces: Workspace[];
   claimLimit: number;
   openThreads?: OpenThread[];
-  runOptions?: { supportsReasoningLevel?: boolean; supportsBaseBranch?: boolean };
+  runOptions?: { supportsModel?: boolean; supportsReasoningLevel?: boolean; supportsBaseBranch?: boolean };
 };
 export type Synced = { connectionId: string; disabledTargetIds: string[]; commands: Command[] };
 

@@ -107,7 +107,7 @@ test("sync advertises capabilities and runs the claimed options through the adap
     journal.reports().some(item => item.report.outboxId === missing.outboxId && item.report.status === "failed"));
   await runner.tick(signal());
   for (const sync of state.syncs) {
-    assert.deepEqual(sync.runOptions, { supportsReasoningLevel: true, supportsBaseBranch: true });
+    assert.deepEqual(sync.runOptions, { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true });
   }
   const tape = await readTape(shim.tape);
   assert.equal(tape.length, 1);

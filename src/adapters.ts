@@ -4,7 +4,7 @@ import { access, readFile, stat } from "node:fs/promises";
 import { closeSync, constants, openSync, fstatSync, fsyncSync, readSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { record, RunnerError, type RunnerKind, type Report } from "./protocol.js";
+import { isReasoningLevel, record, RunnerError, type RunnerKind, type Report, type StartOptions } from "./protocol.js";
 
 type Outcome = Pick<Report, "status" | "summary" | "prUrl">;
 type DecoderCallbacks = { session: (id: string) => void; result: (outcome: Outcome) => void };
@@ -14,6 +14,7 @@ type TurnOptions = {
   binary: string;
   prompt: string;
   sessionId?: string;
+  startOptions?: StartOptions;
   fullAccess: boolean;
   stateRoot: string;
   path: string;
@@ -39,10 +40,20 @@ export async function findBinary(kind: RunnerKind, path: string) {
   throw new RunnerError(`Install ${label(kind)} and make ${binary} available on the runner's PATH.`);
 }
 
+// An attached value keeps model IDs beginning with a dash from being parsed as flags.
+function modelArgs(flag: string, model: string | undefined) {
+  if (!model) return [];
+  return model.startsWith("-") ? [flag + "=" + model] : [flag, model];
+}
+
 export function launchArgs(
   kind: RunnerKind, cwd: string, sessionId: string | undefined, fullAccess: boolean, stateRoot: string,
+  { model, reasoningLevel }: StartOptions = {},
 ) {
   if (sessionId && !nativeId(sessionId)) throw new RunnerError("The native session ID is invalid.");
+  if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
+    throw new RunnerError(`${label(kind)} does not support the requested reasoning level. Use low, medium, high or xhigh.`);
+  }
   const privatePaths = ["secrets", "spool", "journal.sqlite*"].map(name => join(stateRoot, name));
   if (kind === "claude_code") {
     const expected = sessionId ?? randomUUID();
@@ -56,6 +67,8 @@ export function launchArgs(
     return {
       expected,
       args: ["-p", "--output-format", "json", sessionId ? "--resume" : "--session-id", expected,
+        ...modelArgs("--model", model),
+        ...(reasoningLevel ? ["--effort", reasoningLevel] : []),
         ...(fullAccess ? ["--dangerously-skip-permissions"] : [
           "--restricted", "--tools", "Bash,Read,Edit,Write,Glob,Grep",
           "--strict-mcp-config", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
@@ -72,6 +85,8 @@ export function launchArgs(
     expected: sessionId,
     // Resume inherits -C and -s from exec. The message is read from stdin in both paths.
     args: [...(fullAccess ? [] : ["-a", "never"]), "exec", "-C", cwd, ...mode, "--skip-git-repo-check",
+      ...modelArgs("-m", model),
+      ...(reasoningLevel ? ["-c", `model_reasoning_effort="${reasoningLevel}"`] : []),
       ...(sessionId ? ["resume", "--json", sessionId, "-"] : ["--json", "-"])],
   };
 }
@@ -155,7 +170,9 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
 }
 
 export async function runTurn(options: TurnOptions): Promise<void> {
-  const { args, expected } = launchArgs(options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot);
+  const { args, expected } = launchArgs(
+    options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot, options.startOptions,
+  );
   options.signal.throwIfAborted();
   let observed = false;
   const session = (id: string) => {

@@ -32,13 +32,35 @@ export async function project(input: string): Promise<Project> {
   };
 }
 
-export async function workingDirectory(target: Project, workRoot: string, workId: string, signal: AbortSignal) {
+async function resolveBaseBranch(path: string, branch: string, signal: AbortSignal) {
+  const refs = branch.startsWith("refs/heads/") || branch.startsWith("refs/remotes/")
+    ? [branch] : ["refs/heads/" + branch, "refs/remotes/" + branch, "refs/remotes/origin/" + branch];
+  for (const ref of refs) {
+    try {
+      const result = await git(path, ["for-each-ref", "--format=%(refname) %(objectname)", "--", ref], signal);
+      const exact = result.stdout.split("\n").find(row => row.startsWith(ref + " "));
+      if (exact) return exact.slice(ref.length + 1);
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new RunnerError("Could not verify the requested Git base branch in the approved project.");
+    }
+  }
+  throw new RunnerError(`Git base branch "${branch}" does not exist in the approved project.`);
+}
+
+export async function workingDirectory(
+  target: Project, workRoot: string, workId: string, signal: AbortSignal, baseBranch?: string,
+) {
   await checkDirectory(target.path);
-  if (!target.git) return target.path;
+  if (!target.git) {
+    if (baseBranch) throw new RunnerError("A Git checkout is required to use a base branch.");
+    return target.path;
+  }
+  const startPoint = baseBranch ? await resolveBaseBranch(target.path, baseBranch, signal) : "HEAD";
   await privateDirectory(workRoot, true);
   const cwd = join(workRoot, workId);
   try {
-    await git(target.path, ["worktree", "add", "--detach", cwd, "HEAD"], signal);
+    await git(target.path, ["worktree", "add", "--detach", cwd, startPoint], signal);
     return cwd;
   } catch {
     throw new RunnerError("Could not create a Git worktree. Check that the project has a commit and Git is available.");

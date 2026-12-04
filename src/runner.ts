@@ -109,7 +109,9 @@ export class Runner {
     process.env.PATH = config.path;
     const approved = new Map(config.projects.map(project => [project.id, project]));
     const workspaces = config.projects.map(({ id, name }) => ({ id, name }));
-    const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces } as const;
+    const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces,
+      runOptions: { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true },
+    } as const;
     const preflight = await this.transport.sync({ ...base, claimLimit: 0 }, signal);
     this.journal.bind(preflight.connectionId);
     const disabled = new Set(preflight.disabledTargetIds);
@@ -176,6 +178,18 @@ export class Runner {
       }
       const session = command.kind === "start" ? undefined : this.journal.session(command.externalThreadId);
       const active = command.kind === "start" ? undefined : [...this.active].find(turn => turn.session === command.externalThreadId);
+      if (command.optionRefusal) {
+        this.pending.delete(command.outboxId);
+        const claim = this.journal.begin(command);
+        if (claim) {
+          const sessionId = command.kind === "start" ? undefined : command.externalThreadId;
+          const summary = command.kind === "start" || session?.targetId === target.id
+            ? command.optionRefusal : "This runner does not own the requested session in this project.";
+          this.journal.finish(claim, sessionId, { status: "failed", summary });
+          this.pulse.request();
+        }
+        continue;
+      }
       if (command.kind === "cancel") {
         this.pending.delete(command.outboxId);
         const claim = this.journal.begin(command);
@@ -225,8 +239,9 @@ export class Runner {
     try {
       const binary = await findBinary(kind, path);
       let cwd: string;
+      const startOptions = command.kind === "start" ? command.options : undefined;
       if (command.kind === "start") {
-        cwd = await workingDirectory(target, this.paths.worktrees, claim.spoolId, signal);
+        cwd = await workingDirectory(target, this.paths.worktrees, claim.spoolId, signal, startOptions?.baseBranch);
       } else {
         if (!prior || prior.targetId !== target.id || prior.state !== "idle") {
           throw new RunnerError("This native session is unavailable or needs attention in its original project.");
@@ -244,7 +259,7 @@ export class Runner {
       invoked = true;
       await runTurn({
         kind, cwd, binary, path, fullAccess, signal, prompt: command.text, sessionId: prior?.id,
-        stateRoot: this.paths.root, spool: this.spool(claim),
+        stateRoot: this.paths.root, spool: this.spool(claim), startOptions,
         session: id => {
           this.journal.attach(claim, id, cwd, prior?.title ?? claim.title, true);
           turn.session = id;

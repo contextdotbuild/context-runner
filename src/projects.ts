@@ -37,13 +37,12 @@ async function resolveBaseBranch(path: string, branch: string, signal: AbortSign
     ? [branch] : ["refs/heads/" + branch, "refs/remotes/" + branch, "refs/remotes/origin/" + branch];
   for (const ref of refs) {
     try {
-      const result = await git(path, ["rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"], signal);
-      return result.stdout.trim();
+      const result = await git(path, ["for-each-ref", "--format=%(refname) %(objectname)", "--", ref], signal);
+      const exact = result.stdout.split("\n").find(row => row.startsWith(ref + " "));
+      if (exact) return exact.slice(ref.length + 1);
     } catch (error) {
       signal.throwIfAborted();
-      if ((error as { code?: number }).code !== 1) {
-        throw new RunnerError("Could not verify the requested Git base branch in the approved project.");
-      }
+      throw new RunnerError("Could not verify the requested Git base branch in the approved project.");
     }
   }
   throw new RunnerError(`Git base branch "${branch}" does not exist in the approved project.`);

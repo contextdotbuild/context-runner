@@ -58,17 +58,17 @@ test("wire starts accept only bounded model, effort and safe branch values", () 
   }
   assert.equal(parse({ model: "m".repeat(120) }).options.model.length, 120);
   assert.equal(parse({ model: "-example" }).options.model, "-example");
-  for (const options of [null, [], "model", 0]) assert.throws(() => parse(options), /invalid coding start options/);
+  for (const options of [null, [], "model", 0]) assert.match(parse(options).optionRefusal, /invalid coding start options/);
   for (const model of ["", "x".repeat(121), " model", "model\n", "model;echo", null, 5]) {
-    assert.throws(() => parse({ model }), /invalid coding model/);
+    assert.match(parse({ model }).optionRefusal, /invalid coding model/);
   }
   for (const reasoningLevel of ["max", "High", "", null]) {
-    assert.throws(() => parse({ reasoningLevel }), /unsupported coding reasoning level/);
+    assert.match(parse({ reasoningLevel }).optionRefusal, /unsupported coding reasoning level/);
   }
   for (const baseBranch of ["", "-main", "HEAD", "v1..v2", "/main", "main/", ".hidden", "foo/.hidden",
     "foo//bar", "foo.lock/bar", "main.", "foo bar", "foo\n", "foo;pwd", 'foo${bar}', "foo|bar",
     "foo&bar", "foo^", "foo~1", "foo@{1}", "foo\\bar", "x".repeat(257), null]) {
-    assert.throws(() => parse({ baseBranch }), /invalid coding base branch/);
+    assert.match(parse({ baseBranch }).optionRefusal, /invalid coding base branch/);
   }
 });
 
@@ -77,17 +77,20 @@ test("worktrees use exact local and remote-tracking branches and refuse missing 
   const git = args => exec("git", ["-C", target.path, ...args]);
   const base = (await git(["rev-parse", "HEAD"])).stdout.trim();
   await git(["branch", "release/next"]);
+  await git(["branch", "release+hotfix"]);
   await git(["update-ref", "refs/remotes/origin/remote-only", base]);
   await git(["tag", "tag-only"]);
+  await git(["tag", "refs/heads/disguised"]);
   const main = await commit(target.path, "Main moves forward");
   const checkout = branch => workingDirectory(target, paths.worktrees, randomUUID(), signal(), branch);
-  for (const [branch, expected] of [[undefined, main], ["release/next", base], ["remote-only", base],
+  for (const [branch, expected] of [[undefined, main], ["release/next", base], ["release+hotfix", base], ["remote-only", base],
     ["refs/heads/release/next", base], ["refs/remotes/origin/remote-only", base], ["origin/remote-only", base]]) {
     const cwd = await checkout(branch);
     assert.notEqual(cwd, target.path);
     assert.equal((await exec("git", ["-C", cwd, "rev-parse", "HEAD"])).stdout.trim(), expected);
   }
   await assert.rejects(checkout("tag-only"), /does not exist/);
+  await assert.rejects(checkout("disguised"), /does not exist/);
   await assert.rejects(checkout("missing"), /does not exist/);
   await assert.rejects(workingDirectory({ ...target, git: false }, paths.worktrees, randomUUID(), signal(), "main"),
     /Git checkout is required/);
@@ -101,7 +104,8 @@ test("sync advertises capabilities and runs the claimed options through the adap
   await commit(target.path, "New head");
   const task = command(target.id, { options: { model: "example/model", reasoningLevel: "xhigh", baseBranch: "review/base" } });
   const missing = command(target.id, { options: { baseBranch: "missing" } });
-  state.commands.push(task, missing);
+  const invalid = command(target.id, { options: { reasoningLevel: "unsupported" } });
+  state.commands.push(invalid, task, missing);
   await runner.tick(signal());
   await until(() => journal.reports().some(item => item.report.outboxId === task.outboxId && item.report.status === "idle") &&
     journal.reports().some(item => item.report.outboxId === missing.outboxId && item.report.status === "failed"));
@@ -119,6 +123,9 @@ test("sync advertises capabilities and runs the claimed options through the adap
   const failure = state.reports.find(report => report.outboxId === missing.outboxId);
   assert.match(failure.summary, /Git base branch "missing" does not exist/);
   assert.equal(failure.externalThreadId, undefined);
+  const invalidFailure = state.reports.find(report => report.outboxId === invalid.outboxId);
+  assert.equal(invalidFailure.status, "failed");
+  assert.match(invalidFailure.summary, /unsupported coding reasoning level/);
   assert.throws(() => journal.begin({ ...task, options: { ...task.options, model: "different" } }), /different data/);
 });
 

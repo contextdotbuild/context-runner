@@ -74,7 +74,7 @@ test("MCP negotiates SSE, rotates an expired token, and saves the new grant", as
   assert.equal(await revoke(fetch, saved[0], signal()), true);
 });
 
-for (const refusal of ["tool", "rpc"]) {
+for (const refusal of ["model", "tool", "rpc"]) {
   test(`MCP downgrades run options after a legacy ${refusal} schema refusal without dropping claims`, async t => {
     const { connection, state } = await connected(t);
     const mcp = new McpClient(fetch, connection, async () => assert.fail());
@@ -85,11 +85,14 @@ for (const refusal of ["tool", "rpc"]) {
     state.rejectRunOptions = refusal;
     assert.equal((await mcp.sync(input, signal())).commands[0].outboxId, claimed.outboxId);
     assert.deepEqual(state.syncs[0].runOptions, runOptions);
-    assert.equal(state.syncs[1].runOptions, undefined);
-    assert.equal(state.syncs[1].claimLimit, 1);
+    const originalOptions = { supportsReasoningLevel: true, supportsBaseBranch: true };
+    assert.deepEqual(state.syncs[1].runOptions, originalOptions);
+    const accepted = refusal === "model" ? originalOptions : undefined;
+    assert.deepEqual(state.syncs.at(-1).runOptions, accepted);
+    assert.equal(state.syncs.at(-1).claimLimit, 1);
     await mcp.sync(input, signal());
-    assert.equal(state.syncs.length, 3);
-    assert.equal(state.syncs[2].runOptions, undefined);
+    assert.equal(state.syncs.length, refusal === "model" ? 3 : 4);
+    assert.deepEqual(state.syncs.at(-1).runOptions, accepted);
   });
 }
 

@@ -61,6 +61,7 @@ export class McpClient {
   private protocol?: string;
   private id = 0;
   private pendingRotation?: Connection;
+  private legacyRunOptionsMode?: "original" | "none";
   private retryRunOptionsAt = 0;
 
   constructor(
@@ -108,6 +109,7 @@ export class McpClient {
       await response.body?.cancel();
       this.session = null;
       this.protocol = undefined;
+      this.legacyRunOptionsMode = undefined;
       this.retryRunOptionsAt = 0;
       await this.initialize(signal);
       return this.rpc(method, params, signal, report, false);
@@ -179,17 +181,32 @@ export class McpClient {
 
   async sync(input: Sync, signal: AbortSignal) {
     const { runOptions, ...legacy } = input;
-    if (runOptions && Date.now() >= this.retryRunOptionsAt) {
+    const call = async (args: Sync) => parseSync(await this.tool("coding_runner_sync", args, signal), args.claimLimit);
+    if (!runOptions) return call(legacy);
+    const { supportsModel, ...originalOptions } = runOptions;
+    const original = { ...legacy, runOptions: originalOptions };
+    if (Date.now() < this.retryRunOptionsAt) {
+      return call(this.legacyRunOptionsMode === "original" ? original : legacy);
+    }
+    try {
+      return await call(input);
+    } catch (error) {
+      if (!(error instanceof RunnerInputInvalid)) throw error;
+    }
+    if (supportsModel !== undefined) {
       try {
-        return parseSync(await this.tool("coding_runner_sync", input, signal), input.claimLimit);
-      } catch (error) {
-        if (!(error instanceof RunnerInputInvalid)) throw error;
-        const result = parseSync(await this.tool("coding_runner_sync", legacy, signal), legacy.claimLimit);
+        const result = await call(original);
+        this.legacyRunOptionsMode = "original";
         this.retryRunOptionsAt = Date.now() + 5 * 60_000;
         return result;
+      } catch (error) {
+        if (!(error instanceof RunnerInputInvalid)) throw error;
       }
     }
-    return parseSync(await this.tool("coding_runner_sync", legacy, signal), legacy.claimLimit);
+    const result = await call(legacy);
+    this.legacyRunOptionsMode = "none";
+    this.retryRunOptionsAt = Date.now() + 5 * 60_000;
+    return result;
   }
 
   async report(input: Report, signal: AbortSignal) {

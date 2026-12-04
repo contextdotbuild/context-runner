@@ -178,6 +178,18 @@ export class Runner {
       }
       const session = command.kind === "start" ? undefined : this.journal.session(command.externalThreadId);
       const active = command.kind === "start" ? undefined : [...this.active].find(turn => turn.session === command.externalThreadId);
+      if (command.optionRefusal) {
+        this.pending.delete(command.outboxId);
+        const claim = this.journal.begin(command);
+        if (claim) {
+          const sessionId = command.kind === "start" ? undefined : command.externalThreadId;
+          const summary = command.kind === "start" || session?.targetId === target.id
+            ? command.optionRefusal : "This runner does not own the requested session in this project.";
+          this.journal.finish(claim, sessionId, { status: "failed", summary });
+          this.pulse.request();
+        }
+        continue;
+      }
       if (command.kind === "cancel") {
         this.pending.delete(command.outboxId);
         const claim = this.journal.begin(command);

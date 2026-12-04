@@ -140,6 +140,9 @@ export async function mock(t) {
       if (params.name === "coding_runner_sync") {
         const input = params.arguments;
         state.syncs.push(input);
+        if (input.runOptions?.supportsModel && state.rejectRunOptions === "model") {
+          return rpc({ isError: true, structuredContent: { code: "runner_input_invalid" } });
+        }
         if (input.runOptions && state.rejectRunOptions === "tool") {
           return rpc({ isError: true, structuredContent: { code: "runner_input_invalid" } });
         }

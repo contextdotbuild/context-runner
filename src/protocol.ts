@@ -21,6 +21,7 @@ export type Command = {
   text: string;
   workUrl: string;
   authorName: string;
+  optionRefusal?: string;
 } & (
   { kind: "start"; title?: string; options?: StartOptions } |
   { kind: "message" | "cancel"; externalThreadId: string }
@@ -67,27 +68,29 @@ export function httpsUrl(value: unknown): value is string {
 }
 
 const modelPattern = /^[A-Za-z0-9._:/@-]{1,120}$/u;
-const branchPattern = /^(?!-)[A-Za-z0-9._/-]{1,256}$/u;
+const branchPattern = /^(?!-)[A-Za-z0-9._/+\-]{1,256}$/u;
 
 export function isReasoningLevel(value: unknown): value is ReasoningLevel {
   return value === "low" || value === "medium" || value === "high" || value === "xhigh";
 }
 
+class RunnerOptionInvalid extends RunnerError {}
+
 function parseStartOptions(value: unknown): StartOptions {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new RunnerError("Context returned invalid coding start options.");
+    throw new RunnerOptionInvalid("Context returned invalid coding start options.");
   }
   const { model, reasoningLevel, baseBranch } = record(value);
   if (model !== undefined && (typeof model !== "string" || !modelPattern.test(model))) {
-    throw new RunnerError("Context returned an invalid coding model.");
+    throw new RunnerOptionInvalid("Context returned an invalid coding model.");
   }
   if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
-    throw new RunnerError("Context returned an unsupported coding reasoning level. Use low, medium, high or xhigh.");
+    throw new RunnerOptionInvalid("Context returned an unsupported coding reasoning level. Use low, medium, high or xhigh.");
   }
   if (baseBranch !== undefined && (typeof baseBranch !== "string" || !branchPattern.test(baseBranch) ||
       baseBranch === "HEAD" || baseBranch.includes("..") || baseBranch.endsWith(".") ||
       baseBranch.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".lock")))) {
-    throw new RunnerError("Context returned an invalid coding base branch.");
+    throw new RunnerOptionInvalid("Context returned an invalid coding base branch.");
   }
   return { model, reasoningLevel, baseBranch };
 }
@@ -101,11 +104,19 @@ function parseCommand(value: unknown): Command {
   }
   const fields = { outboxId, taskId, targetId, idempotencyKey, text, workUrl, authorName };
   if (kind === "start" && externalThreadId === undefined && (title === undefined || bounded(title))) {
-    return item.options === undefined ? { ...fields, kind, title } :
-      { ...fields, kind, title, options: parseStartOptions(item.options) };
+    const start = { ...fields, kind: "start" as const, title };
+    if (item.options === undefined) return start;
+    try {
+      return { ...start, options: parseStartOptions(item.options) };
+    } catch (error) {
+      if (!(error instanceof RunnerOptionInvalid)) throw error;
+      return { ...start, optionRefusal: error.message };
+    }
   }
   if ((kind === "message" || kind === "cancel") && bounded(externalThreadId)) {
-    return { ...fields, kind, externalThreadId };
+    return { ...fields, kind, externalThreadId,
+      ...(item.options !== undefined ? { optionRefusal: "Run options apply only to coding starts." } : {}),
+    };
   }
   throw new RunnerError("Context returned an invalid coding command.");
 }

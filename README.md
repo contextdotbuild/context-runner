@@ -13,7 +13,7 @@ npx @contextbuild/runner connect codex
 
 The runner connects to `https://app.context.build/mcp/runner` by default. Use `--name <label>` to set the connection name and repeat `--project <dir>` to share several projects. Use `--staging` or `--url <mcp-runner-url>` to choose another endpoint explicitly.
 
-The runner defaults to workspace-write access. Claude Code runs in restricted mode with its native sandbox, and Codex uses its workspace-write permissions profile. Pass `--full-access` during setup to grant the coding CLI unrestricted access. New Git tasks use a separate worktree. Follow-ups reuse the worktree and coding session.
+The runner defaults to workspace-write access. Claude Code runs in a sandbox that can edit the project, create a branch and push to GitHub, and cannot read the runner's saved connection. Codex uses workspace-write access with network so it can push. Pass `--full-access` during setup to grant the coding CLI unrestricted access. New Git tasks use a separate worktree. Follow-ups reuse the worktree and coding session.
 
 ## Background service
 

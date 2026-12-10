@@ -14,18 +14,26 @@ test("Claude launches a reserved UUID and resumes that UUID under fail-closed sa
   const resumed = launchArgs("claude_code", "/work tree", id, false, "/runner");
   assert.equal(resumed.expected, id);
   assert.deepEqual(resumed.args.slice(3, 5), ["--resume", id]);
-  assert.ok(resumed.args.includes("--restricted"));
+  assert.ok(!resumed.args.includes("--restricted"));
   const settings = JSON.parse(resumed.args[resumed.args.indexOf("--settings") + 1]);
   assert.equal(settings.sandbox.failIfUnavailable, true);
   assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
   assert.ok(settings.sandbox.filesystem.denyRead.includes("/runner/secrets"));
+  assert.ok(settings.sandbox.network.allowedDomains.includes("github.com"));
+  assert.deepEqual(settings.permissions.allow, ["Bash(git *)", "Bash(gh *)"]);
   assert.ok(!resumed.args.includes("--dangerously-skip-permissions"));
   assert.ok(launchArgs("claude_code", "/work tree", id, true, "/runner").args.includes("--dangerously-skip-permissions"));
+  const withGit = launchArgs("claude_code", "/work tree", undefined, false, "/runner", {}, ["/repo/.git"]);
+  assert.equal(withGit.args[withGit.args.indexOf("--add-dir") + 1], "/repo/.git");
+  const gitSettings = JSON.parse(withGit.args[withGit.args.indexOf("--settings") + 1]);
+  assert.deepEqual(gitSettings.sandbox.filesystem.allowWrite, ["/repo/.git"]);
+  assert.ok(!launchArgs("claude_code", "/work tree", undefined, false, "/runner", {}, ["/runner/secrets"]).args.includes("--add-dir"));
 });
 
 test("Codex starts and resumes in the original directory with workspace-write and no approvals", () => {
   const fresh = launchArgs("codex", "/work tree", undefined, false, "/runner");
   assert.deepEqual(fresh.args.slice(0, 5), ["-a", "never", "exec", "-C", "/work tree"]);
+  assert.ok(fresh.args.some(arg => arg.includes('network={enabled=true}')));
   assert.ok(fresh.args.some(arg => arg.startsWith('permissions.context_runner={extends=":workspace"')));
   assert.ok(fresh.args.some(arg => arg.includes('"/runner/secrets"="deny"')));
   assert.deepEqual(fresh.args.slice(-2), ["--json", "-"]);
@@ -33,6 +41,8 @@ test("Codex starts and resumes in the original directory with workspace-write an
   assert.deepEqual(resumed.args.slice(-4), ["resume", "--json", id, "-"]);
   assert.ok(!resumed.args.includes("--dangerously-bypass-approvals-and-sandbox"));
   assert.ok(launchArgs("codex", "/work tree", id, true, "/runner").args.includes("--dangerously-bypass-approvals-and-sandbox"));
+  const withGit = launchArgs("codex", "/work tree", undefined, false, "/runner", {}, ["/repo/.git"]);
+  assert.equal(withGit.args[withGit.args.indexOf("--add-dir") + 1], "/repo/.git");
   assert.throws(() => launchArgs("codex", "/work tree", "--last", false, "/runner"), /invalid/);
 });
 
@@ -48,7 +58,8 @@ test("native starts pass approved model and reasoning as individual arguments", 
     const claude = launchArgs("claude_code", cwd, undefined, false, path, { model, reasoningLevel }).args;
     present(claude, "--model", model);
     present(claude, "--effort", reasoningLevel);
-    assert.ok(claude.includes("--restricted"));
+    assert.ok(!claude.includes("--restricted"));
+    assert.ok(claude.includes("Bash(git *)"));
     const codex = launchArgs("codex", cwd, undefined, false, path, { model, reasoningLevel }).args;
     present(codex, "-m", model);
     present(codex, "-c", `model_reasoning_effort="${reasoningLevel}"`);

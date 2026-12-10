@@ -109,8 +109,9 @@ export class SelfUpdate {
         await this.schedule(0);
         return true;
       }
-      // Whatever the install left behind, the launcher starts this release again.
-      if (before && after?.release !== before.release) await writeLauncher(this.paths, before);
+      // An install that says it worked but left another version behind is undone. A failed one changed nothing,
+      // and a person's own update may be running at the same moment.
+      if (installed && before && after?.release !== before.release) await writeLauncher(this.paths, before);
       throw new RunnerError(`Context Runner ${newest} could not be installed. This version keeps running.`);
     } catch (error) {
       if (signal.aborted) throw error;

@@ -1,4 +1,6 @@
 import { execFile, spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -40,7 +42,7 @@ export class Service {
     readonly platform: System,
     readonly id: string,
     private paths: Paths,
-    private node = process.execPath,
+    private node = stableNode(process.execPath),
     private run: Run = systemRun,
     home = homedir(),
     uid = process.getuid?.(),
@@ -52,8 +54,8 @@ export class Service {
       join(home, "Library", "LaunchAgents", this.name + ".plist");
   }
 
-  render() {
-    const args = [this.node, this.paths.launcher, "_service", this.paths.root, this.id];
+  render(node = this.node) {
+    const args = [node, this.paths.launcher, "_service", this.paths.root, this.id];
     if (this.platform === "linux") {
       return [
         "[Unit]", "Description=Context coding runner", "StartLimitIntervalSec=0", "",
@@ -76,6 +78,12 @@ export class Service {
     ].join("\n");
   }
 
+  /** launchd can still be taking the service down when bootout returns, more so mid-task. Wait for it to let go. */
+  private async bootout() {
+    await this.launchctl("bootout", `${this.domain}/${this.name}`);
+    for (let attempt = 0; attempt < 40 && await this.enabled(); attempt++) await wait(250);
+  }
+
   private systemctl(...args: string[]) { return this.run("systemctl", ["--user", ...args]); }
   private launchctl(...args: string[]) { return this.run("/bin/launchctl", args); }
 
@@ -92,6 +100,42 @@ export class Service {
     }
     if (!(await this.launchctl("bootstrap", this.domain, this.file)).ok) {
       throw new RunnerError("Could not start the macOS LaunchAgent. Run connect in a signed-in macOS desktop session.");
+    }
+  }
+
+  /** The Node.js program the installed service file starts. */
+  async installedNode() {
+    const text = await readFile(this.file, "utf8").catch(error => { if (!missing(error)) throw error; });
+    if (!text) return undefined;
+    if (this.platform === "linux") {
+      const quoted = /^ExecStart=("(?:[^"\\]|\\.)*")/m.exec(text)?.[1];
+      return quoted ? (JSON.parse(quoted) as string).replaceAll("%%", "%").replaceAll("$$", "$") : undefined;
+    }
+    const raw = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(text)?.[1];
+    return raw?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+  }
+
+  /**
+   * The Node.js the service file should start instead of the one it names, if any: Homebrew's lasting `opt` path
+   * for a versioned Cellar path, or this Node.js when the one it names is gone.
+   */
+  async repairTarget() {
+    const node = await this.installedNode();
+    if (!node) return undefined;
+    if (!await lstat(node).then(() => true, () => false)) return node === this.node ? undefined : this.node;
+    const lasting = stableNode(node);
+    return lasting === node ? undefined : lasting;
+  }
+
+  /**
+   * Writes the service file again to start `node`. On macOS this takes the service out of launchd, which stops
+   * a process still running from a deleted program, so call it only when no task is running.
+   */
+  async repair(node: string) {
+    if (this.platform === "darwin") await this.bootout();
+    await writeAtomic(this.file, this.render(node));
+    if (this.platform === "linux" && !(await this.systemctl("daemon-reload")).ok) {
+      throw new RunnerError("systemd could not reload the runner's service. Run the update again.");
     }
   }
 
@@ -141,7 +185,7 @@ export class Service {
       }
       return;
     }
-    await this.launchctl("bootout", `${this.domain}/${this.name}`);
+    await this.bootout();
     if (await this.enabled()) throw new RunnerError("The macOS LaunchAgent could not be stopped. Run disconnect again.");
     await removeFile(this.file);
   }
@@ -178,4 +222,19 @@ export function system() {
     process.env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
   }
   return process.platform;
+}
+
+/**
+ * Homebrew deletes a Node.js version's Cellar folder when it upgrades, and keeps `<prefix>/opt/<formula>` pointing at
+ * the current version. A service that names the `opt` path survives the upgrade. Other paths are kept as they are.
+ */
+export function stableNode(node: string) {
+  const cellar = /^(.+)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(node);
+  if (!cellar) return node;
+  const lasting = `${cellar[1]}/opt/${cellar[2]}/bin/node`;
+  try {
+    return realpathSync(lasting) === realpathSync(node) ? lasting : node;
+  } catch {
+    return node;
+  }
 }

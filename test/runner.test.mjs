@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { Journal, lock } from "../dist/journal.js";
 import { McpClient } from "../dist/mcp.js";
 import { authorize } from "../dist/oauth.js";
-import { project, workingDirectory } from "../dist/projects.js";
+import { project, workingDirectory, writableGitDirectories } from "../dist/projects.js";
 import { parseSync } from "../dist/protocol.js";
 import { PollWake, Runner } from "../dist/runner.js";
 import { privateDirectory } from "../dist/secrets.js";
@@ -311,6 +311,21 @@ test("poll wakes immediately on a signal and still respects an explicit server w
   const begin = performance.now();
   await pulse.wait(80, clock.signal, false);
   assert.ok(performance.now() - begin >= 50);
+});
+
+test("a worktree is allowed to write the main repository git directory, not the runner state", async t => {
+  const root = await temporary(t);
+  const work = join(root, "project");
+  await mkdir(work);
+  await exec("git", ["-C", work, "init", "-b", "main"]);
+  await commit(work, "Initial main");
+  const target = await project(work);
+  const paths = statePaths(join(root, "state"));
+  const cwd = await workingDirectory(target, paths.worktrees, randomUUID(), signal());
+  const dirs = await writableGitDirectories(cwd, paths.root);
+  const common = (await exec("git", ["-C", work, "rev-parse", "--path-format=absolute", "--git-common-dir"])).stdout.trim();
+  assert.ok(dirs.includes(common));
+  assert.ok(dirs.every(dir => dir !== paths.root && !dir.startsWith(paths.root + "/")));
 });
 
 test("poll rechecks after a simulated suspend and resume before its planned interval", async () => {

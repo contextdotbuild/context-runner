@@ -67,6 +67,25 @@ export async function workingDirectory(
   }
 }
 
+/** Git directories a worktree must be allowed to write. The main checkout's git directory is outside the worktree, so a sandbox
+ * that only allows the worktree refuses branch, commit and push. The runner's own state is never included. */
+export async function writableGitDirectories(cwd: string, stateRoot: string): Promise<string[]> {
+  const found: string[] = [];
+  const root = await realpath(stateRoot).catch(() => stateRoot);
+  const rootPrefix = root.endsWith("/") ? root : `${root}/`;
+  for (const flag of ["--git-common-dir", "--git-dir"]) {
+    try {
+      const result = await git(cwd, ["rev-parse", "--path-format=absolute", flag]);
+      const path = result.stdout.trim();
+      if (!path.startsWith("/") || path.includes("\0")) continue;
+      const resolved = await realpath(path);
+      if (resolved === root || resolved.startsWith(rootPrefix) || found.includes(resolved)) continue;
+      found.push(resolved);
+    } catch { /* Not a git checkout, or git metadata is gone. */ }
+  }
+  return found;
+}
+
 export async function checkDirectory(path: string) {
   if (await realpath(path).catch(() => undefined) !== path || !(await stat(path)).isDirectory()) {
     throw new RunnerError("The approved working directory is unavailable.");

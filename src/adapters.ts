@@ -17,6 +17,7 @@ type TurnOptions = {
   startOptions?: StartOptions;
   fullAccess: boolean;
   stateRoot: string;
+  gitDirs?: readonly string[];
   path: string;
   spool: string;
   signal: AbortSignal;
@@ -46,22 +47,35 @@ function modelArgs(flag: string, model: string | undefined) {
   return model.startsWith("-") ? [flag + "=" + model] : [flag, model];
 }
 
+const gitHosts = ["github.com", "*.github.com", "ssh.github.com", "gitlab.com", "*.gitlab.com", "registry.npmjs.org", "*.npmjs.org"];
+
 export function launchArgs(
   kind: RunnerKind, cwd: string, sessionId: string | undefined, fullAccess: boolean, stateRoot: string,
   { model, reasoningLevel }: StartOptions = {},
+  gitDirs: readonly string[] = [],
 ) {
   if (sessionId && !nativeId(sessionId)) throw new RunnerError("The native session ID is invalid.");
   if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
     throw new RunnerError(`${label(kind)} does not support the requested reasoning level. Use low, medium, high or xhigh.`);
   }
   const privatePaths = ["secrets", "spool", "journal.sqlite*"].map(name => join(stateRoot, name));
+  const statePrefix = stateRoot.endsWith("/") ? stateRoot : `${stateRoot}/`;
+  const writable = gitDirs.filter(dir => dir.startsWith("/") && !dir.includes("\0") && dir !== stateRoot && !dir.startsWith(statePrefix));
+  const extraDirs = writable.flatMap(dir => ["--add-dir", dir]);
   if (kind === "claude_code") {
     const expected = sessionId ?? randomUUID();
+    // Restricted mode refuses git writes unless a person approves them, and this runner has nobody to ask.
+    // The sandbox still denies the runner's saved connection, and Claude keeps hooks and git config protected.
     const safe = {
       disableAllHooks: true,
+      permissions: { allow: ["Bash(git *)", "Bash(gh *)"] },
       sandbox: {
         enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false,
-        filesystem: { denyRead: privatePaths, denyWrite: privatePaths },
+        filesystem: {
+          denyRead: privatePaths, denyWrite: privatePaths,
+          ...(writable.length ? { allowWrite: [...writable] } : {}),
+        },
+        network: { allowedDomains: gitHosts },
       },
     };
     return {
@@ -70,21 +84,22 @@ export function launchArgs(
         ...modelArgs("--model", model),
         ...(reasoningLevel ? ["--effort", reasoningLevel] : []),
         ...(fullAccess ? ["--dangerously-skip-permissions"] : [
-          "--restricted", "--tools", "Bash,Read,Edit,Write,Glob,Grep",
+          "--tools", "Bash,Read,Edit,Write,Glob,Grep", "--allowedTools", "Bash(git *)", "Bash(gh *)",
+          ...extraDirs,
           "--strict-mcp-config", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
           "--settings", JSON.stringify(safe),
         ])],
     };
   }
   const denyRead = privatePaths.map(path => JSON.stringify(path) + '="deny"').join(", ");
-  const permissions = 'permissions.context_runner={extends=":workspace",network={enabled=false},filesystem={' + denyRead + '}}';
+  const permissions = 'permissions.context_runner={extends=":workspace",network={enabled=true},filesystem={' + denyRead + '}}';
   const mode = fullAccess ? ["--dangerously-bypass-approvals-and-sandbox"] : [
     "-c", 'default_permissions="context_runner"', "-c", permissions,
   ];
   return {
     expected: sessionId,
     // Resume inherits -C and -s from exec. The message is read from stdin in both paths.
-    args: [...(fullAccess ? [] : ["-a", "never"]), "exec", "-C", cwd, ...mode, "--skip-git-repo-check",
+    args: [...(fullAccess ? [] : ["-a", "never"]), "exec", "-C", cwd, ...extraDirs, ...mode, "--skip-git-repo-check",
       ...modelArgs("-m", model),
       ...(reasoningLevel ? ["-c", `model_reasoning_effort="${reasoningLevel}"`] : []),
       ...(sessionId ? ["resume", "--json", sessionId, "-"] : ["--json", "-"])],
@@ -171,7 +186,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
 
 export async function runTurn(options: TurnOptions): Promise<void> {
   const { args, expected } = launchArgs(
-    options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot, options.startOptions,
+    options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot, options.startOptions, options.gitDirs,
   );
   options.signal.throwIfAborted();
   let observed = false;

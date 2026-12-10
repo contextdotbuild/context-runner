@@ -1,6 +1,6 @@
 {
   "name": "@contextbuild/runner",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Persistent Context runner for Claude Code and Codex",
   "license": "MIT",
   "repository": {

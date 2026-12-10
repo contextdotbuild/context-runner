@@ -6,7 +6,7 @@ import { recoverOutput, runTurn, findBinary } from "./adapters.js";
 import { Journal, lock, type Claim, type Session } from "./journal.js";
 import { AccessWithdrawn, McpClient, TargetWithdrawn } from "./mcp.js";
 import { loadConnection } from "./oauth.js";
-import { checkSessionDirectory, workingDirectory, type Project } from "./projects.js";
+import { checkSessionDirectory, workingDirectory, writableGitDirectories, type Project } from "./projects.js";
 import { RunnerError, threadLimit, version, type Command, type Report, type Synced, type Sync } from "./protocol.js";
 import { privateDirectory, removeFile, writeAtomic } from "./secrets.js";
 import { readConfig, type Health, type Paths } from "./state.js";
@@ -257,9 +257,10 @@ export class Runner {
       signal.throwIfAborted();
       this.journal.invoke(claim, cwd, prior?.id);
       invoked = true;
+      const gitDirs = await writableGitDirectories(cwd, this.paths.root);
       await runTurn({
         kind, cwd, binary, path, fullAccess, signal, prompt: command.text, sessionId: prior?.id,
-        stateRoot: this.paths.root, spool: this.spool(claim), startOptions,
+        stateRoot: this.paths.root, spool: this.spool(claim), startOptions, gitDirs,
         session: id => {
           this.journal.attach(claim, id, cwd, prior?.title ?? claim.title, true);
           turn.session = id;

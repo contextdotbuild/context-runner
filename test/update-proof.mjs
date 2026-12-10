@@ -1,15 +1,16 @@
 // The proof for real launchd and systemd. CI runs it on macOS and Linux, never on a person's computer:
 // install the runner from an old release tag, start a task, run the update a person pastes, and check that
 // the background service runs the new version on the same connection without cutting the task off.
-//   PROOF_FROM=github:contextdotbuild/context-runner#v0.1.0 PROOF_TO=github:contextdotbuild/context-runner#<sha> node --test test/update-proof.mjs
+//   PROOF_FROM=github:contextdotbuild/context-runner#v0.1.0 PROOF_TO=github:contextdotbuild/context-runner#<branch> node --test test/update-proof.mjs
+// npm cannot run a GitHub package pinned to a bare commit, so PROOF_TO names a branch or tag, as people and self-update do.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { binaries, command, exec, mock, temporary, until } from "./helpers.mjs";
+import { binaries, command, exec, mock, until } from "./helpers.mjs";
 
 const from = process.env.PROOF_FROM;
 const to = process.env.PROOF_TO;
@@ -46,13 +47,19 @@ function npx(spec, args, env, cwd) {
 }
 
 test("the background service moves from an old release to this one on the same connection", { skip: !from || !to, timeout: 900_000 }, async t => {
-  const root = await temporary(t);
+  // Disconnect first, while the stand-in Context still answers, then remove the files.
+  const root = await realpath(await mkdtemp(join(tmpdir(), "context-runner-proof-")));
+  let env = process.env;
+  t.after(async () => {
+    await npx(to, ["disconnect"], env, tmpdir()).catch(error => t.diagnostic(String(error)));
+    await rm(root, { recursive: true, force: true });
+  });
   const work = join(root, "Code", "work");
   const mobile = await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git");
   await repo(join(work, "accrue-api"), "https://github.com/rockets-hq/accrue-api.git");
   const shim = await binaries(root);
   const { state, url } = await mock(t);
-  const env = { ...process.env, PATH: shim.path };
+  env = { ...process.env, PATH: shim.path };
   const runner = process.env.CONTEXT_RUNNER_HOME ?? join(homedir(), ".context-runner");
   const health = async () => JSON.parse(await readFile(join(runner, "status.json"), "utf8").catch(() => "{}"));
   const config = async () => JSON.parse(await readFile(join(runner, "config.json"), "utf8"));
@@ -65,7 +72,6 @@ test("the background service moves from an old release to this one on the same c
   const wake = () => process.platform === "darwin"
     ? exec("/bin/launchctl", ["kill", "SIGHUP", `gui/${uid}/${label}`])
     : exec("systemctl", ["--user", "kill", "--kill-whom=main", "--signal=HUP", label]);
-  t.after(() => npx(to, ["disconnect"], env, root).catch(error => t.diagnostic(String(error))));
 
   const connected = await npx(from, ["connect", "claude", "--name", "Update proof", "--url", url], env, mobile);
   assert.match(connected, /background service checked in with Context/);

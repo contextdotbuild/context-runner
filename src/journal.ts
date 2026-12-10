@@ -81,6 +81,7 @@ export class Journal {
       ...(options?.model || options?.reasoningLevel || options?.baseBranch
         ? [options.model, options.reasoningLevel, options.baseBranch] : []),
       ...(command.optionRefusal ? [command.optionRefusal] : []),
+      ...(command.readOnly ? ["read-only"] : []),
     ])).digest("hex");
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT * FROM claims WHERE outboxId = ? OR operation = ?")

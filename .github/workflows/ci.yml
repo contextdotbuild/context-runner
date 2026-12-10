@@ -55,3 +55,29 @@ jobs:
           PROOF_FROM: github:contextdotbuild/context-runner#v0.1.0
           PROOF_TO: github:contextdotbuild/context-runner#${{ github.head_ref || github.ref_name }}
         run: node --test --test-reporter=spec test/update-proof.mjs
+
+  # Connects from tag v0.3.0 as a real launchd or systemd service, makes its update check due, and checks that it
+  # installs the newest release tag by itself.
+  self-update-proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Start the user's systemd manager
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for attempt in $(seq 1 30); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: A v0.3.0 service installs the newest release by itself
+        env:
+          PROOF_FROM: github:contextdotbuild/context-runner#v0.3.0
+        run: node --test --test-reporter=spec test/self-update-proof.mjs

@@ -19,7 +19,7 @@ The runner defaults to workspace-write access. Claude Code runs in a sandbox tha
 
 ## Updates
 
-The runner keeps itself up to date. When no task is running, it checks this repository for a newer release about every six hours, installs it and restarts. It never installs an older version. If an update fails, it keeps the version it has and tries again later.
+The runner keeps itself up to date. When no task is running, it checks this repository for a newer release about every six hours, installs it and restarts. It never installs an older version. If an update fails, it keeps the version it has and tries again later. Each update also shares Git repositories that have appeared beside your projects since. A project you removed stays removed.
 
 To update now, run:
 

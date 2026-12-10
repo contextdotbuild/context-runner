@@ -181,12 +181,13 @@ async function connect(paths: Paths, args: string[]) {
   });
 }
 
-async function checkedIn(paths: Paths, manager: Service, id: string, version: string, since: number, waitMs = 45_000) {
-  const deadline = Date.now() + waitMs;
+/** Waits for a service process other than `replaced` to check in with this version. */
+async function checkedIn(paths: Paths, manager: Service, id: string, version: string, since: number, replaced?: number) {
+  const deadline = Date.now() + 45_000;
   while (Date.now() < deadline && !controller.signal.aborted) {
     const health = await readHealth(paths);
     if (health?.id === id && health.mode === "service" && health.version === version && (health.checkedAt ?? 0) >= since &&
-        !health.error && await manager.running()) return true;
+        health.pid !== replaced && !health.error && await manager.running()) return true;
     await wait(250);
   }
   return false;
@@ -240,7 +241,7 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
     }
     if (name !== undefined) config.name = name;
     const found = await share(paths, config, named);
-    if (installed !== version) await installRelease(paths);
+    await installRelease(paths);
     await saveConfig(paths, config);
     if (fromService !== undefined) {
       console.log(`Installed Context Runner ${version}. The service restarts when no task is running.`);
@@ -249,20 +250,19 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
     const manager = service(paths, config);
     const health = await readHealth(paths);
     const since = Date.now();
+    const running = await manager.running();
     let waiting = false;
-    if (!await manager.running()) await manager.start();
-    else if (health?.version === version || health?.version) {
-      // Release 0.3.0 and later finish running turns, then restart into the installed release by themselves.
-      await manager.wake();
-      waiting = health.version !== version && busy(paths.journal);
-    } else if (!busy(paths.journal)) await manager.restart();
-    else {
-      await restartWhenIdle(paths, config.id, version);
+    if (!running) await manager.start();
+    else if (busy(paths.journal)) {
       waiting = true;
-    }
+      // Release 0.3.0 and later finish running turns, then restart into the installed release by themselves.
+      if (health?.version) await manager.wake();
+      else await restartWhenIdle(paths, config.id, version);
+    } else if (health?.version) await manager.wake();
+    else await manager.restart();
     if (waiting) {
       console.log(`A coding task is running. The runner moves to version ${version} when it finishes. You can close this terminal.`);
-    } else if (await checkedIn(paths, manager, config.id, version, since)) {
+    } else if (await checkedIn(paths, manager, config.id, version, since, running ? health?.pid : undefined)) {
       console.log(`Context Runner ${version} is running and checked in with Context. You stay connected. You can close this terminal.`);
     } else {
       const latest = await readHealth(paths);

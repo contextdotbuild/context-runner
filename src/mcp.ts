@@ -64,6 +64,7 @@ export class McpClient {
   private legacyRunOptionsMode?: "original" | "none";
   private retryRunOptionsAt = 0;
   private retryFullReportAt = 0;
+  private retryIdentityAt = 0;
 
   constructor(
     private fetcher: Fetch,
@@ -112,6 +113,7 @@ export class McpClient {
       this.protocol = undefined;
       this.legacyRunOptionsMode = undefined;
       this.retryRunOptionsAt = 0;
+      this.retryIdentityAt = 0;
       await this.initialize(signal);
       return this.rpc(method, params, signal, report, false);
     }
@@ -185,6 +187,20 @@ export class McpClient {
   }
 
   async sync(input: Sync, signal: AbortSignal) {
+    const { runnerVersion, abilities, ...plain } = input;
+    if ((runnerVersion !== undefined || abilities !== undefined) && Date.now() >= this.retryIdentityAt) {
+      try {
+        return parseSync(await this.tool("coding_runner_sync", input, signal), input.claimLimit);
+      } catch (error) {
+        // A Context from before runner versions refuses both fields. Keep checking in without them, and offer them again later.
+        if (!(error instanceof RunnerInputInvalid)) throw error;
+        this.retryIdentityAt = Date.now() + 30 * 60_000;
+      }
+    }
+    return this.syncRunOptions(plain, signal);
+  }
+
+  private async syncRunOptions(input: Sync, signal: AbortSignal) {
     const { runOptions, ...legacy } = input;
     const call = async (args: Sync) => parseSync(await this.tool("coding_runner_sync", args, signal), args.claimLimit);
     if (!runOptions) return call(legacy);

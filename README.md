@@ -17,6 +17,8 @@ The runner connects to `https://app.context.build/mcp/runner` by default. Use `-
 
 The runner defaults to workspace-write access. Claude Code runs in a sandbox that can edit the project, create a branch and push to GitHub, and cannot read the runner's saved connection. Codex uses workspace-write access with network so it can push. Pass `--full-access` during setup to grant the coding CLI unrestricted access. New Git tasks use a separate worktree. Follow-ups reuse the worktree and coding session.
 
+When Context marks a request read-only, the runner first fetches the project's latest code from its remote, then runs the coding CLI so it can only read: Claude Code gets only its file reading tools, and Codex runs in its read-only sandbox. Nothing is written and nothing goes over the network, even on a runner with full access. When it checks in, the runner tells Context its version and whether its sessions run in a sandbox.
+
 ## Updates
 
 The runner keeps itself up to date. When no task is running, it checks this repository for a newer release about every six hours, installs it and restarts. It never installs an older version. If an update fails, it keeps the version it has and tries again later.

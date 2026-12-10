@@ -90,7 +90,7 @@ for (const platform of ["linux", "darwin"]) {
     const paths = statePaths(join(root, "state & %$ dir"));
     const id = "332211ffee0099887766";
     const calls = [];
-    const run = async (program, args) => { calls.push([program, ...args]); return { ok: true, stdout: "" }; };
+    const run = async (program, args) => { calls.push([program, ...args]); return { ok: args[0] !== "print", stdout: "" }; };
     const { cellar, opt } = await brew(root, "23.1.0");
     const service = node => new Service(platform, id, paths, node, run, root, 501);
 
@@ -119,3 +119,22 @@ for (const platform of ["linux", "darwin"]) {
     assert.equal(await service(gone).repairTarget(), undefined, "nothing better to write than the same missing path");
   });
 }
+
+test("macOS disconnect waits for launchd to finish taking the service down after bootout", async t => {
+  const root = await temporary(t);
+  const paths = statePaths(join(root, "state"));
+  let loaded = false;
+  let lingering = 0;
+  const run = async (program, args) => {
+    const [verb] = args;
+    if (verb === "bootstrap") loaded = true;
+    // launchd keeps listing the service for a few checks after bootout returns.
+    if (verb === "bootout") { loaded = false; lingering = 3; }
+    if (verb === "print") return { ok: loaded || lingering-- > 0, stdout: "" };
+    return { ok: true, stdout: "" };
+  };
+  const service = new Service("darwin", "332211ffee0099887766", paths, "/fixed/node", run, root, 501);
+  await service.install();
+  await service.uninstall();
+  await assert.rejects(lstat(service.file), { code: "ENOENT" });
+});

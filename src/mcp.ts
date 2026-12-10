@@ -63,6 +63,7 @@ export class McpClient {
   private pendingRotation?: Connection;
   private legacyRunOptionsMode?: "original" | "none";
   private retryRunOptionsAt = 0;
+  private retryFullReportAt = 0;
 
   constructor(
     private fetcher: Fetch,
@@ -131,6 +132,7 @@ export class McpClient {
       if (method === "tools/call" && "name" in params && params.name === "coding_runner_sync" && code === -32602) {
         throw new RunnerInputInvalid("Context rejected the runner request.");
       }
+      if (report && code === -32602) throw new RunnerInputInvalid("Context declined this coding update.", true);
       throw new RunnerError("Context rejected the MCP request.", report && [-32600, -32601, -32602].includes(Number(code)));
     }
     return payload.result;
@@ -168,6 +170,9 @@ export class McpClient {
       const stopped = typeof code === "string" && accessErrors.has(code);
       const terminal = name === "coding_runner_report" && (typeof code === "string"
         ? terminalReports.has(code) : typeof detail === "string" && terminalMessages.has(detail));
+      if (name === "coding_runner_report" && code === "runner_input_invalid") {
+        throw new RunnerInputInvalid("Context declined this coding update.", true);
+      }
       if (code === "runner_access_withdrawn" && name === "coding_runner_report") {
         throw new TargetWithdrawn("Context withdrew access to this coding update.", true);
       }
@@ -210,7 +215,20 @@ export class McpClient {
   }
 
   async report(input: Report, signal: AbortSignal) {
-    const receipt = record(await this.tool("coding_runner_report", input, signal));
+    const { fullReport, ...summary } = input;
+    const send = async (report: Report) => record(await this.tool("coding_runner_report", report, signal));
+    let receipt: Record<string, unknown>;
+    if (fullReport === undefined || Date.now() < this.retryFullReportAt) receipt = await send(summary);
+    else {
+      try {
+        receipt = await send(input);
+      } catch (error) {
+        // A Context that does not take the whole report yet still receives the cut summary.
+        if (!(error instanceof RunnerInputInvalid)) throw error;
+        this.retryFullReportAt = Date.now() + 30 * 60_000;
+        receipt = await send(summary);
+      }
+    }
     if (receipt.contractVersion !== 1 || !bounded(receipt.taskId) || receipt.taskId !== input.taskId) {
       throw new RunnerError("Context returned a mismatched coding report receipt.");
     }

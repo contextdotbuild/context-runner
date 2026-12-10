@@ -182,3 +182,38 @@ test("connect on a connected machine updates it in place, and a 0.3.0 service fi
     assert.equal((await m.config()).autoUpdate, false);
     assert.match((await m.invoke(cli, ["status"])).stdout, /Automatic updates off\./);
   });
+
+test("an update that must repair the service file waits for the running task, then repairs it and restarts",
+  { skip: process.platform !== "linux", timeout: 120_000 }, async t => {
+    const m = await machine(t);
+    await m.invoke(cli, ["connect", "claude", "--url", m.url], m.mobile);
+    const { id, projects: [mobile] } = await m.config();
+    const name = `context-runner-${id}.service`;
+    const unit = join(m.home, ".config", "systemd", "user", name);
+    // The service starts Node.js through a path that later disappears, like a Homebrew Cellar folder after an upgrade.
+    const old = join(m.root, "Cellar", "node", "23.1.0", "bin");
+    await mkdir(old, { recursive: true });
+    await writeFile(join(old, "node"), `#!/bin/sh\nexec "${process.execPath}" "$@"\n`);
+    await chmod(join(old, "node"), 0o700);
+    const text = await readFile(unit, "utf8");
+    await writeFile(unit, text.replace(JSON.stringify(process.execPath), JSON.stringify(join(old, "node"))));
+    const before = await m.pid(name);
+    await exec(join(m.root, "fixture bin", "systemctl"), ["--user", "restart", name], { env: m.env });
+    await until(async () => { const value = await m.health(); return value.pid !== undefined && value.pid !== before && value.checkedAt; }, 30_000);
+
+    const task = command(mobile.id, { text: "sleep 6" });
+    m.state.commands.push(task);
+    await m.wake(name);
+    await until(() => m.state.reports.find(report => report.outboxId === task.outboxId && report.status === "running"));
+    await rm(join(m.root, "Cellar"), { recursive: true });
+    const updated = await m.invoke(await later("9.9.9"), ["update"]);
+    assert.match(updated.stdout, /A coding task is running/);
+    assert.match(await readFile(unit, "utf8"), /Cellar\/node\/23\.1\.0/, "the service file is not touched while the task runs");
+
+    const finished = await until(() => m.state.reports.find(report => report.outboxId === task.outboxId && report.summary), 30_000);
+    assert.equal(finished.summary, "Claude replied: sleep 6", "the task was not cut off");
+    await until(async () => (await m.health()).version === "9.9.9" && (await m.health()).checkedAt, 60_000);
+    const repaired = await readFile(unit, "utf8");
+    assert.doesNotMatch(repaired, /Cellar/);
+    assert.match(repaired, new RegExp(`ExecStart=${JSON.stringify(process.execPath).replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`));
+  });

@@ -1,10 +1,10 @@
 export const version = 1;
 export const targetLimit = 100;
 export const threadLimit = 50;
-/** The field Context uses to mark a command read-only. Provisional until Back Office defines it. */
+/** The field Context uses to mark a command read-only: `readOnly: true` at the top of the command. Absent means read and write. */
 export const readOnlyField = "readOnly";
-/** The runner tells Context it takes read-only commands only once it reads the exact field Context sends. */
-export const readOnlyCommands = false;
+/** The runner tells Context it takes read-only commands. Context sends `readOnly` only to a runner that says so. */
+export const readOnlyCommands = true;
 export type RunnerKind = "claude_code" | "codex";
 export type Workspace = { id: string; name: string; description?: string };
 export type OpenThread = {

@@ -1,6 +1,10 @@
 export const version = 1;
 export const targetLimit = 100;
 export const threadLimit = 50;
+/** The field Context uses to mark a command read-only: `readOnly: true` at the top of the command. Absent means read and write. */
+export const readOnlyField = "readOnly";
+/** The runner tells Context it takes read-only commands. Context sends `readOnly` only to a runner that says so. */
+export const readOnlyCommands = true;
 export type RunnerKind = "claude_code" | "codex";
 export type Workspace = { id: string; name: string; description?: string };
 export type OpenThread = {
@@ -21,6 +25,8 @@ export type Command = {
   text: string;
   workUrl: string;
   authorName: string;
+  /** Run with no file writes and no network, whatever the runner's access. */
+  readOnly?: true;
   optionRefusal?: string;
 } & (
   { kind: "start"; title?: string; options?: StartOptions } |
@@ -39,10 +45,14 @@ export type Report = {
   question?: string;
   prUrl?: string;
 };
+/** What a runner can enforce, as Context names it. */
+export type Ability = "read_only" | "sandbox";
 export type Sync = {
   contractVersion: 1;
   runnerName: string;
   runnerKind: RunnerKind;
+  runnerVersion?: string;
+  abilities?: Ability[];
   workspaces: Workspace[];
   claimLimit: number;
   openThreads?: OpenThread[];
@@ -104,7 +114,9 @@ function parseCommand(value: unknown): Command {
     !bounded(authorName) || !httpsUrl(workUrl) || typeof text !== "string" || text.length > 8000) {
     throw new RunnerError("Context returned an invalid coding command.");
   }
-  const fields = { outboxId, taskId, targetId, idempotencyKey, text, workUrl, authorName };
+  const marker = item[readOnlyField];
+  if (marker !== undefined && typeof marker !== "boolean") throw new RunnerError("Context returned an invalid coding command.");
+  const fields = { outboxId, taskId, targetId, idempotencyKey, text, workUrl, authorName, ...(marker ? { readOnly: true as const } : {}) };
   if (kind === "start" && externalThreadId === undefined && (title === undefined || bounded(title))) {
     const start = { ...fields, kind: "start" as const, title };
     if (item.options === undefined) return start;

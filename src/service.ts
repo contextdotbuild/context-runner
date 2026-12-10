@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -77,6 +78,12 @@ export class Service {
     ].join("\n");
   }
 
+  /** launchd can still be taking the service down when bootout returns, more so mid-task. Wait for it to let go. */
+  private async bootout() {
+    await this.launchctl("bootout", `${this.domain}/${this.name}`);
+    for (let attempt = 0; attempt < 40 && await this.enabled(); attempt++) await wait(250);
+  }
+
   private systemctl(...args: string[]) { return this.run("systemctl", ["--user", ...args]); }
   private launchctl(...args: string[]) { return this.run("/bin/launchctl", args); }
 
@@ -125,7 +132,7 @@ export class Service {
    * a process still running from a deleted program, so call it only when no task is running.
    */
   async repair(node: string) {
-    if (this.platform === "darwin") await this.launchctl("bootout", `${this.domain}/${this.name}`);
+    if (this.platform === "darwin") await this.bootout();
     await writeAtomic(this.file, this.render(node));
     if (this.platform === "linux" && !(await this.systemctl("daemon-reload")).ok) {
       throw new RunnerError("systemd could not reload the runner's service. Run the update again.");
@@ -178,7 +185,7 @@ export class Service {
       }
       return;
     }
-    await this.launchctl("bootout", `${this.domain}/${this.name}`);
+    await this.bootout();
     if (await this.enabled()) throw new RunnerError("The macOS LaunchAgent could not be stopped. Run disconnect again.");
     await removeFile(this.file);
   }

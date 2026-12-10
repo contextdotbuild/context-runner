@@ -108,7 +108,7 @@ for (const tag of ["v0.1.0", "v0.1.1"]) {
       assert.match(updated.stdout, new RegExp(`A coding task is running\\. The runner moves to version ${version.replaceAll(".", "\\.")} when it finishes`));
       assert.match(updated.stdout, /GitHub repository rockets-hq\/accrue-api/);
       assert.match(updated.stdout, /remove-project <folder>/);
-      assert.doesNotMatch(updated.stdout, /—/);
+      assert.doesNotMatch(updated.stdout, /\u2014/);
 
       const finished = await until(() => m.state.reports.find(report => report.outboxId === task.outboxId && report.summary), 20_000);
       assert.equal(finished.status, "idle");

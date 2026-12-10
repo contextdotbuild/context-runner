@@ -248,6 +248,7 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
       return;
     }
     const manager = service(paths, config);
+    if (await manager.heal()) console.log("The background service now starts with the Node.js this update ran with.");
     const health = await readHealth(paths);
     const since = Date.now();
     const running = await manager.running();

@@ -95,6 +95,31 @@ export class Service {
     }
   }
 
+  /** The Node.js program the installed service file starts. */
+  async installedNode() {
+    const text = await readFile(this.file, "utf8").catch(error => { if (!missing(error)) throw error; });
+    if (!text) return undefined;
+    if (this.platform === "linux") {
+      const quoted = /^ExecStart=("(?:[^"\\]|\\.)*")/m.exec(text)?.[1];
+      return quoted ? (JSON.parse(quoted) as string).replaceAll("%%", "%").replaceAll("$$", "$") : undefined;
+    }
+    const raw = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]*)<\/string>/.exec(text)?.[1];
+    return raw?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
+  }
+
+  /** Writes the service file again when the Node.js it starts is gone, as after a Homebrew upgrade. True if it did. */
+  async heal() {
+    const node = await this.installedNode();
+    if (!node || node === this.node || await lstat(node).then(() => true, () => false)) return false;
+    // The service cannot be running without its program, so taking it out of launchd stops nothing.
+    if (this.platform === "darwin") await this.launchctl("bootout", `${this.domain}/${this.name}`);
+    await writeAtomic(this.file, this.render());
+    if (this.platform === "linux" && !(await this.systemctl("daemon-reload")).ok) {
+      throw new RunnerError("systemd could not reload the runner's service. Run the update again.");
+    }
+    return true;
+  }
+
   /** Starts the service, writing its file again if it is gone. */
   async start() {
     if (!await lstat(this.file).then(() => true, error => { if (!missing(error)) throw error; return false; })) return this.install();

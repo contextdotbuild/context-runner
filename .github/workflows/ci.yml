@@ -53,5 +53,5 @@ jobs:
       - name: Update a v0.1.0 service to this commit
         env:
           PROOF_FROM: github:contextdotbuild/context-runner#v0.1.0
-          PROOF_TO: github:contextdotbuild/context-runner#${{ github.event.pull_request.head.sha || github.sha }}
+          PROOF_TO: github:contextdotbuild/context-runner#${{ github.head_ref || github.ref_name }}
         run: node --test --test-reporter=spec test/update-proof.mjs

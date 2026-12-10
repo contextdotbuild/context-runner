@@ -83,17 +83,19 @@ test("the background service moves from an old release to this one on the same c
   const sign = await grant();
   const registrations = state.clients.size;
 
-  const task = command(project.id, { text: "sleep 8", title: "Long task during the update" });
+  // Fetch and build the new version first, so the update itself lands while the task runs.
+  await npx(to, ["--help"], env, root);
+  const task = command(project.id, { text: "sleep 30", title: "Long task during the update" });
   state.commands.push(task);
   await wake();
   await until(() => state.reports.find(report => report.outboxId === task.outboxId && report.status === "running"), 30_000);
 
   const updated = await npx(to, ["update"], env, root);
   t.diagnostic(updated.replace(/\/\S+\/Code\/work\//g, ".../"));
-  assert.match(updated, /A coding task is running/);
-  const finished = await until(() => state.reports.find(report => report.outboxId === task.outboxId && report.summary), 60_000);
+  const finished = await until(() => state.reports.find(report => report.outboxId === task.outboxId && report.summary), 90_000);
+  assert.equal(finished.summary, "Claude replied: sleep 30", "the task was not cut off");
   assert.equal(finished.status, "idle");
-  assert.equal(finished.summary, "Claude replied: sleep 8");
+  assert.match(updated, /A coding task is running/);
 
   const after = await until(async () => { const value = await health(); return value.version === version && value.checkedAt && value; }, 60_000);
   assert.notEqual(after.pid, before.pid);

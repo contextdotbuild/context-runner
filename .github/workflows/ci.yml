@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          # The update tests build the 0.1.0 and 0.1.1 release tags.
+          fetch-depth: 0
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -26,3 +29,29 @@ jobs:
           cd "$scratch"
           npx --yes "git+file://$GITHUB_WORKSPACE" --help
           npx --yes ./contextbuild-runner-*.tgz --help
+
+  # Installs the runner from tag v0.1.0 as a real launchd or systemd service, then runs the update a person pastes.
+  update-proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Start the user's systemd manager
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for attempt in $(seq 1 30); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Update a v0.1.0 service to this commit
+        env:
+          PROOF_FROM: github:contextdotbuild/context-runner#v0.1.0
+          PROOF_TO: github:contextdotbuild/context-runner#${{ github.event.pull_request.head.sha || github.sha }}
+        run: node --test --test-reporter=spec test/update-proof.mjs

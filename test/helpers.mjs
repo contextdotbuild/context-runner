@@ -65,7 +65,7 @@ export async function mock(t) {
   const state = {
     syncs: [], reports: [], attempts: [], commands: [], disabled: [], revoked: false,
     clients: new Map(), codes: new Map(), pkce: false, refreshes: 0, terminal: new Map(),
-    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false, rejectRunOptions: null, rejectFullReport: null,
+    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false, rejectRunOptions: null, rejectFullReport: null, rejectIdentity: false,
   };
   const server = createServer(async (req, res) => {
     const origin = "http://127.0.0.1:" + server.address().port;
@@ -140,6 +140,10 @@ export async function mock(t) {
       if (params.name === "coding_runner_sync") {
         const input = params.arguments;
         state.syncs.push(input);
+        // A Context from before runner versions refuses both fields, as its strict schema does.
+        if (state.rejectIdentity && ("runnerVersion" in input || "abilities" in input)) {
+          return rpc({ isError: true, structuredContent: { code: "runner_input_invalid" } });
+        }
         if (input.runOptions?.supportsModel && state.rejectRunOptions === "model") {
           return rpc({ isError: true, structuredContent: { code: "runner_input_invalid" } });
         }

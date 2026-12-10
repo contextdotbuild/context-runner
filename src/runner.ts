@@ -7,7 +7,7 @@ import { Journal, lock, type Claim, type Session } from "./journal.js";
 import { AccessWithdrawn, McpClient, TargetWithdrawn } from "./mcp.js";
 import { loadConnection } from "./oauth.js";
 import { checkSessionDirectory, workingDirectory, writableGitDirectories, type Project } from "./projects.js";
-import { RunnerError, threadLimit, version, type Command, type Report, type Synced, type Sync } from "./protocol.js";
+import { readOnlyCommands, RunnerError, threadLimit, version, type Ability, type Command, type Report, type Synced, type Sync } from "./protocol.js";
 import { privateDirectory, removeFile, writeAtomic } from "./secrets.js";
 import { readConfig, type Health, type Paths } from "./state.js";
 import { failedToStart, markHealthy, ownRelease, packageVersion, pruneReleases, readLauncher, releaseVersion, writeLauncher } from "./release.js";
@@ -21,6 +21,11 @@ type Transport = {
 };
 
 const interval = 12_000;
+
+/** Only what this runner enforces. Full access has no sandbox. A read-only run is enforced either way. */
+export function abilities(fullAccess: boolean): Ability[] {
+  return [...(readOnlyCommands ? ["read_only" as const] : []), ...(fullAccess ? [] : ["sandbox" as const])];
+}
 const concurrentTurns = 2;
 const message = (error: unknown) => error instanceof RunnerError ? error.message : "The runner encountered a local error. Check its service logs.";
 const cancelled = "The coding turn was cancelled.";
@@ -73,7 +78,7 @@ export class Runner {
 
   get running() { return this.active.size; }
 
-  constructor(private paths: Paths, private journal: Journal, private transport: Transport) {}
+  constructor(private paths: Paths, private journal: Journal, private transport: Transport, private version?: string) {}
 
   private spool(claim: Claim) { return join(this.paths.spool, claim.spoolId); }
 
@@ -117,6 +122,7 @@ export class Runner {
     const workspaces = config.projects.map(({ id, name, description }) => ({ id, name, ...(description ? { description } : {}) }));
     const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces,
       runOptions: { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true },
+      ...(this.version ? { runnerVersion: this.version, abilities: abilities(config.fullAccess) } : {}),
     } as const;
     const preflight = await this.transport.sync({ ...base, claimLimit: 0 }, signal);
     this.journal.bind(preflight.connectionId);
@@ -247,7 +253,7 @@ export class Runner {
       let cwd: string;
       const startOptions = command.kind === "start" ? command.options : undefined;
       if (command.kind === "start") {
-        cwd = await workingDirectory(target, this.paths.worktrees, claim.spoolId, signal, startOptions?.baseBranch);
+        cwd = await workingDirectory(target, this.paths.worktrees, claim.spoolId, signal, startOptions?.baseBranch, command.readOnly);
       } else {
         if (!prior || prior.targetId !== target.id || prior.state !== "idle") {
           throw new RunnerError("This native session is unavailable or needs attention in its original project.");
@@ -263,9 +269,9 @@ export class Runner {
       signal.throwIfAborted();
       this.journal.invoke(claim, cwd, prior?.id);
       invoked = true;
-      const gitDirs = await writableGitDirectories(cwd, this.paths.root);
+      const gitDirs = command.readOnly ? [] : await writableGitDirectories(cwd, this.paths.root);
       await runTurn({
-        kind, cwd, binary, path, fullAccess, signal, prompt: command.text, sessionId: prior?.id,
+        kind, cwd, binary, path, fullAccess, readOnly: command.readOnly, signal, prompt: command.text, sessionId: prior?.id,
         stateRoot: this.paths.root, spool: this.spool(claim), startOptions, gitDirs,
         session: id => {
           this.journal.attach(claim, id, cwd, prior?.title ?? claim.title, true);
@@ -366,7 +372,7 @@ export async function run(
     const version = await packageVersion();
     await privateDirectory(paths.spool, true);
     journal = new Journal(paths.journal);
-    runner = new Runner(paths, journal, new McpClient(fetch, loadConnection(raw), value => paths.secrets.write(JSON.stringify(value))));
+    runner = new Runner(paths, journal, new McpClient(fetch, loadConnection(raw), value => paths.secrets.write(JSON.stringify(value))), version);
     await runner.recover();
     if (mode === "service") release = await Release.start(paths, updater);
     process.on("SIGHUP", runner.pulse.request);

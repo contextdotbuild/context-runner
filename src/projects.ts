@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { lstat, realpath, stat, readdir, rmdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { promisify } from "node:util";
 import { RunnerError, type Workspace } from "./protocol.js";
 import { missing, privateDirectory } from "./secrets.js";
@@ -86,9 +87,11 @@ export async function nearby(shared: Project[], skip: (item: Project) => boolean
   return choices.sort((a, b) => b.used - a.used || a.item.path.localeCompare(b.item.path)).map(choice => choice.item);
 }
 
-async function resolveBaseBranch(path: string, branch: string, signal: AbortSignal) {
-  const refs = branch.startsWith("refs/heads/") || branch.startsWith("refs/remotes/")
-    ? [branch] : ["refs/heads/" + branch, "refs/remotes/" + branch, "refs/remotes/origin/" + branch];
+async function resolveBaseBranch(path: string, branch: string, signal: AbortSignal, fetched = false) {
+  // After a fetch the remote branch is the current code. A local branch of the same name may be behind it.
+  const refs = branch.startsWith("refs/heads/") || branch.startsWith("refs/remotes/") ? [branch]
+    : fetched ? ["refs/remotes/origin/" + branch, "refs/heads/" + branch, "refs/remotes/" + branch]
+    : ["refs/heads/" + branch, "refs/remotes/" + branch, "refs/remotes/origin/" + branch];
   for (const ref of refs) {
     try {
       const result = await git(path, ["for-each-ref", "--format=%(refname) %(objectname)", "--", ref], signal);
@@ -102,15 +105,37 @@ async function resolveBaseBranch(path: string, branch: string, signal: AbortSign
   throw new RunnerError(`Git base branch "${branch}" does not exist in the approved project.`);
 }
 
+/** Brings the remote branches up to date so a read sees current code. A failed fetch leaves the local copy to read. */
+export async function fetchOrigin(path: string, signal: AbortSignal) {
+  // A fetch checks every worktree's HEAD, so it can fail while another task is still creating its worktree.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await run("git", ["-c", "core.hooksPath=/dev/null", "-C", path, "fetch", "--quiet", "--no-tags", "origin"], {
+        env: { ...safeGitEnv(), GIT_TERMINAL_PROMPT: "0" }, signal, timeout: 60_000, maxBuffer: 128 * 1024,
+      });
+      return true;
+    } catch {
+      signal.throwIfAborted();
+      if (attempt === 3) break;
+      await wait(1000, undefined, { signal });
+    }
+  }
+  console.warn("Could not fetch the project's remote branches. The run reads the local copy.");
+  return false;
+}
+
 export async function workingDirectory(
-  target: Project, workRoot: string, workId: string, signal: AbortSignal, baseBranch?: string,
+  target: Project, workRoot: string, workId: string, signal: AbortSignal, baseBranch?: string, fresh = false,
 ) {
   await checkDirectory(target.path);
   if (!target.git) {
     if (baseBranch) throw new RunnerError("A Git checkout is required to use a base branch.");
     return target.path;
   }
-  const startPoint = baseBranch ? await resolveBaseBranch(target.path, baseBranch, signal) : "HEAD";
+  const fetched = fresh && await fetchOrigin(target.path, signal);
+  const remoteHead = fetched && !baseBranch ? await git(target.path, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"], signal)
+    .then(result => result.stdout.trim(), () => undefined) : undefined;
+  const startPoint = baseBranch ? await resolveBaseBranch(target.path, baseBranch, signal, fetched) : remoteHead || "HEAD";
   await privateDirectory(workRoot, true);
   const cwd = join(workRoot, workId);
   try {

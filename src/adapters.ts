@@ -16,6 +16,7 @@ type TurnOptions = {
   sessionId?: string;
   startOptions?: StartOptions;
   fullAccess: boolean;
+  readOnly?: boolean;
   stateRoot: string;
   gitDirs?: readonly string[];
   path: string;
@@ -53,6 +54,7 @@ export function launchArgs(
   kind: RunnerKind, cwd: string, sessionId: string | undefined, fullAccess: boolean, stateRoot: string,
   { model, reasoningLevel }: StartOptions = {},
   gitDirs: readonly string[] = [],
+  readOnly = false,
 ) {
   if (sessionId && !nativeId(sessionId)) throw new RunnerError("The native session ID is invalid.");
   if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
@@ -60,10 +62,29 @@ export function launchArgs(
   }
   const privatePaths = ["secrets", "spool", "journal.sqlite*"].map(name => join(stateRoot, name));
   const statePrefix = stateRoot.endsWith("/") ? stateRoot : `${stateRoot}/`;
-  const writable = gitDirs.filter(dir => dir.startsWith("/") && !dir.includes("\0") && dir !== stateRoot && !dir.startsWith(statePrefix));
+  const writable = readOnly ? [] : gitDirs.filter(dir => dir.startsWith("/") && !dir.includes("\0") && dir !== stateRoot && !dir.startsWith(statePrefix));
   const extraDirs = writable.flatMap(dir => ["--add-dir", dir]);
   if (kind === "claude_code") {
     const expected = sessionId ?? randomUUID();
+    if (readOnly) {
+      // Only tools that read files: no shell, no edits, no web, no MCP. Without a shell the sandbox has nothing to
+      // confine, so a machine without one still runs reads. Reads outside the worktree need an approval nobody gives.
+      const settings = {
+        disableAllHooks: true,
+        permissions: { deny: privatePaths.map(path => `Read(/${path}/**)`).concat(privatePaths.map(path => `Read(/${path})`)) },
+        sandbox: {
+          enabled: true, failIfUnavailable: false, allowUnsandboxedCommands: false,
+          filesystem: { denyRead: privatePaths, denyWrite: privatePaths }, network: { allowedDomains: [] },
+        },
+      };
+      return {
+        expected,
+        args: ["-p", "--output-format", "json", sessionId ? "--resume" : "--session-id", expected,
+          ...modelArgs("--model", model), ...(reasoningLevel ? ["--effort", reasoningLevel] : []),
+          "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--permission-mode", "default", "--permission-prompts", "none",
+          "--settings", JSON.stringify(settings)],
+      };
+    }
     // Restricted mode refuses git writes unless a person approves them, and this runner has nobody to ask.
     // The sandbox still denies the runner's saved connection, and Claude keeps hooks and git config protected.
     const safe = {
@@ -93,13 +114,16 @@ export function launchArgs(
   }
   const denyRead = privatePaths.map(path => JSON.stringify(path) + '="deny"').join(", ");
   const permissions = 'permissions.context_runner={extends=":workspace",network={enabled=true},filesystem={' + denyRead + '}}';
-  const mode = fullAccess ? ["--dangerously-bypass-approvals-and-sandbox"] : [
-    "-c", 'default_permissions="context_runner"', "-c", permissions,
-  ];
+  // The read-only profile has no writable folder and no network, even on a runner with full access.
+  const readOnlyProfile = 'permissions.context_runner_read={extends=":read-only",filesystem={' + denyRead + '}}';
+  const mode = readOnly ? ["-c", 'default_permissions="context_runner_read"', "-c", readOnlyProfile]
+    : fullAccess ? ["--dangerously-bypass-approvals-and-sandbox"] : [
+      "-c", 'default_permissions="context_runner"', "-c", permissions,
+    ];
   return {
     expected: sessionId,
     // Resume inherits -C and -s from exec. The message is read from stdin in both paths.
-    args: [...(fullAccess ? [] : ["-a", "never"]), "exec", "-C", cwd, ...extraDirs, ...mode, "--skip-git-repo-check",
+    args: [...(fullAccess && !readOnly ? [] : ["-a", "never"]), "exec", "-C", cwd, ...extraDirs, ...mode, "--skip-git-repo-check",
       ...modelArgs("-m", model),
       ...(reasoningLevel ? ["-c", `model_reasoning_effort="${reasoningLevel}"`] : []),
       ...(sessionId ? ["resume", "--json", sessionId, "-"] : ["--json", "-"])],
@@ -214,6 +238,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
 export async function runTurn(options: TurnOptions): Promise<void> {
   const { args, expected } = launchArgs(
     options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot, options.startOptions, options.gitDirs,
+    options.readOnly,
   );
   options.signal.throwIfAborted();
   let observed = false;

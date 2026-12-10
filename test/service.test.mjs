@@ -60,3 +60,26 @@ test("macOS installs a correctly escaped persistent LaunchAgent and uninstalls b
   assert.ok(calls.every(call => call[1] !== "bootout" || !call[2].endsWith(".plist")));
   await assert.rejects(lstat(service.file), { code: "ENOENT" });
 });
+
+for (const platform of ["linux", "darwin"]) {
+  test(`an update writes the ${platform} service file again when the Node.js it starts is gone`, async t => {
+    const root = await temporary(t);
+    const paths = statePaths(join(root, "state & %$ dir"));
+    const id = "332211ffee0099887766";
+    const calls = [];
+    const run = async (program, args) => { calls.push([program, ...args]); return { ok: true, stdout: "" }; };
+    const gone = join(root, "Cellar", "node", "22.1.0", "bin", "node & <old>");
+    await new Service(platform, id, paths, gone, run, root, 501).install();
+    const current = new Service(platform, id, paths, process.execPath, run, root, 501);
+    assert.equal(await current.installedNode(), gone);
+    calls.length = 0;
+    assert.equal(await current.heal(), true);
+    assert.equal(await current.installedNode(), process.execPath);
+    assert.ok(calls.some(call => call.includes(platform === "linux" ? "daemon-reload" : "bootout")));
+    // A service whose Node.js still exists is left alone.
+    calls.length = 0;
+    assert.equal(await current.heal(), false);
+    assert.equal(await new Service(platform, id, paths, "/another/node", run, root, 501).heal(), false);
+    assert.deepEqual(calls, []);
+  });
+}

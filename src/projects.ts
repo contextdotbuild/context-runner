@@ -1,13 +1,15 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpath, stat, readdir, rmdir } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { lstat, realpath, stat, readdir, rmdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { RunnerError, type Workspace } from "./protocol.js";
 import { missing, privateDirectory } from "./secrets.js";
 
 const run = promisify(execFile);
-export type Project = Workspace & { path: string; git: boolean };
+/** `repo` names the repository a project is a copy of, so copies and linked worktrees count once. */
+export type Project = Workspace & { path: string; git: boolean; repo?: string };
 const safeGitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
 
 function git(cwd: string, args: string[], signal?: AbortSignal) {
@@ -16,20 +18,72 @@ function git(cwd: string, args: string[], signal?: AbortSignal) {
   });
 }
 
+/** owner/name of a GitHub remote. Credentials and other hosts are never read from the URL. */
+export function githubName(remote: string) {
+  const match = /^(?:git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/|(?:https|git):\/\/(?:[^@/\s]+@)?github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i
+    .exec(remote.trim());
+  return match && match[1] !== "." && match[2] !== "." ? `${match[1]}/${match[2]}` : undefined;
+}
+
+async function repository(path: string, commonDir: string) {
+  const remote = await git(path, ["config", "--get", "remote.origin.url"]).then(result => result.stdout.trim(), () => "");
+  const github = githubName(remote);
+  if (github) return { repo: "github:" + github.toLowerCase(), description: `GitHub repository ${github}` };
+  return { repo: "git:" + await realpath(commonDir).catch(() => commonDir) };
+}
+
 export async function project(input: string): Promise<Project> {
   const directory = await realpath(resolve(input)).catch(() => undefined);
   if (!directory || directory === "/" || !(await stat(directory)).isDirectory()) {
     throw new RunnerError("Choose an existing project directory.");
   }
-  const top = await git(directory, ["rev-parse", "--show-toplevel"]).then(
-    async result => realpath(result.stdout.replace(/\r?\n$/, "")), () => undefined);
-  const path = top ?? directory;
+  const [top, commonDir] = await git(directory, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
+    .then(result => result.stdout.split(/\r?\n/), () => []);
+  const path = top ? await realpath(top) : directory;
   return {
     path,
     id: "dir_" + createHash("sha256").update(path).digest("hex"),
     name: basename(path).trim().slice(0, 256) || "Project",
     git: top !== undefined,
+    ...(top && commonDir ? await repository(path, commonDir) : {}),
   };
+}
+
+/** A runner shares at most this many projects it found by itself, well under Context's limit. */
+export const nearbyLimit = 50;
+
+/** Git repositories in the folders that hold the shared projects, one copy of each repository. Never the home folder's. */
+export async function nearby(shared: Project[], skip: (item: Project) => boolean, home = homedir()) {
+  const homePath = await realpath(home).catch(() => resolve(home));
+  const known = new Set(shared.flatMap(item => [item.path, item.repo]));
+  const folders = new Set(shared.map(item => dirname(item.path)).filter(folder =>
+    folder !== "/" && folder !== homePath && !homePath.startsWith(folder + "/")));
+  const found = new Map<string, { item: Project; main: boolean; used: number }[]>();
+  for (const folder of folders) {
+    const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+    const candidates = entries.filter(entry => entry.isDirectory() && !entry.name.startsWith("."))
+      .map(entry => join(folder, entry.name)).slice(0, 2000);
+    for (let index = 0; index < candidates.length; index += 8) {
+      await Promise.all(candidates.slice(index, index + 8).map(async path => {
+        const dotGit = await lstat(join(path, ".git")).catch(() => undefined);
+        if (!dotGit || known.has(path)) return;
+        const item = await project(path).catch(() => undefined);
+        if (!item?.git || !item.repo || item.path !== path || known.has(item.repo) || skip(item)) return;
+        const used = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"])
+          .then(result => stat(join(result.stdout.trim(), "index")), () => undefined)
+          .then(info => info?.mtimeMs ?? 0, () => 0);
+        const copies = found.get(item.repo) ?? [];
+        copies.push({ item, main: dotGit.isDirectory(), used });
+        found.set(item.repo, copies);
+      }));
+    }
+  }
+  // Prefer the copy named like its repository, then the main checkout, then the one used last.
+  const choices = [...found.values()].map(copies => copies.sort((a, b) => {
+    const named = (copy: typeof a) => Number(copy.item.repo?.endsWith("/" + copy.item.name.toLowerCase()));
+    return named(b) - named(a) || Number(b.main) - Number(a.main) || b.used - a.used || a.item.path.localeCompare(b.item.path);
+  })[0]);
+  return choices.sort((a, b) => b.used - a.used || a.item.path.localeCompare(b.item.path)).map(choice => choice.item);
 }
 
 async function resolveBaseBranch(path: string, branch: string, signal: AbortSignal) {

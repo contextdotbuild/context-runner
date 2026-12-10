@@ -65,7 +65,7 @@ export async function mock(t) {
   const state = {
     syncs: [], reports: [], attempts: [], commands: [], disabled: [], revoked: false,
     clients: new Map(), codes: new Map(), pkce: false, refreshes: 0, terminal: new Map(),
-    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false, rejectRunOptions: null,
+    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false, rejectRunOptions: null, rejectFullReport: null,
   };
   const server = createServer(async (req, res) => {
     const origin = "http://127.0.0.1:" + server.address().port;
@@ -159,6 +159,12 @@ export async function mock(t) {
         const report = params.arguments;
         state.attempts.push(report);
         if (state.blockedReports) return json(503, {});
+        // A Context from before the whole report refuses the unknown field, as its strict schema does.
+        if (state.rejectFullReport && "fullReport" in report) {
+          return state.rejectFullReport === "rpc"
+            ? json(200, { jsonrpc: "2.0", id, error: { code: -32602, message: "Unknown field" } })
+            : rpc({ isError: true, structuredContent: { code: "runner_input_invalid" } });
+        }
         const refusal = state.terminal.get(report.outboxId);
         if (refusal) return rpc({ isError: true, structuredContent: { code: refusal } });
         if (!state.reports.some(item => item.reportId === report.reportId)) state.reports.push(report);

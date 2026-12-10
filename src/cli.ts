@@ -6,25 +6,32 @@ import { delimiter, isAbsolute, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { findBinary, label } from "./adapters.js";
-import { lock } from "./journal.js";
+import { busy, lock } from "./journal.js";
 import { authorize, loadConnection, production, revoke, runnerEndpoint, staging } from "./oauth.js";
-import { project, pruneWorktrees } from "./projects.js";
+import { nearby, nearbyLimit, project, pruneWorktrees, type Project } from "./projects.js";
 import { bounded, RunnerError, targetLimit, type RunnerKind } from "./protocol.js";
+import { compareVersions, installRelease, packageVersion, readLauncher, releaseVersion } from "./release.js";
 import { run } from "./runner.js";
 import { missing, privateDirectory, removeFile } from "./secrets.js";
-import { installLauncher, Service, system } from "./service.js";
+import { Service, system } from "./service.js";
 import { readConfig, readHealth, saveConfig, statePaths, type Config, type Paths } from "./state.js";
+import { releaseRepository } from "./updater.js";
 
+const line = `npx --yes github:${releaseRepository}`;
 const usage = `Connect once and run coding tasks from Context.
 
   context-runner connect <claude|codex> [--project <dir>...] [--name <label>]
                          [--url <mcp-runner-url> | --staging] [--full-access]
+  context-runner update
   context-runner status
   context-runner add <dir> (alias: add-project)
   context-runner remove-project <dir>
+  context-runner auto-update <on|off>
   context-runner logs
   context-runner run --foreground
-  context-runner disconnect`;
+  context-runner disconnect
+
+Run any of these with: ${line} <command>`;
 
 const controller = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => controller.abort());
@@ -79,13 +86,13 @@ async function clearInstallation(paths: Paths, config: Config) {
     await paths.secrets.clear();
     if (stopError) throw stopError;
     const preserved = await pruneWorktrees(paths.worktrees);
-    for (const path of [paths.launcher, paths.journal, paths.journal + "-wal", paths.journal + "-shm", paths.status, paths.logs]) {
+    for (const path of [paths.launcher, paths.journal, paths.journal + "-wal", paths.journal + "-shm", paths.status, paths.updates, paths.logs]) {
       await removeFile(path);
     }
     for (const directory of [paths.installed, paths.spool]) await rm(directory, { recursive: true, force: true });
     await rmdir(resolve(paths.root, "secrets")).catch(error => { if (!missing(error)) throw error; });
     for (const entry of await readdir(paths.root)) {
-      if (/^(config\.json|status\.json|launch\.mjs)\.[a-f0-9-]{36}\.tmp$/.test(entry)) {
+      if (/^(config\.json|status\.json|updates\.json|launch\.mjs)\.[a-f0-9-]{36}\.tmp$/.test(entry)) {
         await removeFile(resolve(paths.root, entry));
       }
     }
@@ -116,6 +123,24 @@ async function connect(paths: Paths, args: string[]) {
   const name = (values.name ?? label(kind)).trim();
   if (!bounded(name)) throw new RunnerError("Use a runner name between 1 and 256 characters.");
   const url = runnerEndpoint(values.url ?? (values.staging ? staging : production));
+  const existing = await readConfig(paths);
+  if (existing) {
+    // Connecting again keeps the sign-in and updates the runner in place.
+    if (existing.disconnecting) throw new RunnerError("Finish removing the runner with context-runner disconnect.");
+    if (existing.kind !== kind) {
+      throw new RunnerError(`This computer is connected with ${label(existing.kind)}. To switch, run disconnect first.`);
+    }
+    const raw = await paths.secrets.read();
+    if (raw && (values.url || values.staging) && loadConnection(raw).runnerUrl !== url) {
+      throw new RunnerError("This runner is connected to another Context address. To switch, run disconnect first.");
+    }
+    if (values["full-access"] && !existing.fullAccess) {
+      throw new RunnerError("This runner has workspace access. To give full access, run disconnect, then connect with --full-access.");
+    }
+    const here = values.project ? undefined : await project(process.cwd()).catch(() => undefined);
+    const named = values.project ? await Promise.all(values.project.map(project)) : here?.git ? [here] : [];
+    return update(paths, { named, name: values.name === undefined ? undefined : name });
+  }
   const path = executablePath();
   system();
   await findBinary(kind, path);
@@ -126,28 +151,19 @@ async function connect(paths: Paths, args: string[]) {
   const config: Config = { id: randomBytes(10).toString("hex"), kind, name, path, projects,
     fullAccess: values["full-access"] ?? false };
   await management(paths, async () => {
-    if (await readConfig(paths)) throw new RunnerError("A runner is already configured. Use add to share another project.");
-    console.log(`Sharing project names and runner session titles for ${projects.map(item => item.path).join(", ")}.`);
+    if (await readConfig(paths)) throw new RunnerError("A runner is already configured. Run connect again to update it.");
+    const found = await share(paths, config, []);
+    console.log("Context will see the names of these projects and the titles of the coding sessions it starts:");
+    shared(config, found);
     if (config.fullAccess) console.log(`${label(kind)} will have full access to this user account's files and commands.`);
     const connection = await authorize(fetch, url, name, browser, controller.signal);
     const manager = service(paths, config);
     try {
       await saveConfig(paths, config);
       await paths.secrets.write(JSON.stringify(connection));
-      await installLauncher(paths);
+      const { version } = await installRelease(paths);
       await manager.install();
-      const deadline = Date.now() + 45_000;
-      let checked = false;
-      while (Date.now() < deadline && !controller.signal.aborted) {
-        const health = await readHealth(paths);
-        if (health?.id === config.id && health.mode === "service" && health.checkedAt && !health.error &&
-            await manager.running()) {
-          checked = true;
-          break;
-        }
-        await wait(250);
-      }
-      if (!checked) {
+      if (!await checkedIn(paths, manager, config.id, version, 0)) {
         const health = await readHealth(paths);
         throw new RunnerError(health?.error ? `The background runner could not check in. ${health.error}` :
           "The background service did not check in with Context.");
@@ -158,18 +174,139 @@ async function connect(paths: Paths, args: string[]) {
       throw error;
     }
     console.log(`${label(kind)} is connected. The background service checked in with Context. You can close this terminal.`);
+    console.log(`To stop sharing a project: ${line} remove-project <folder>`);
     if (!await manager.linger()) {
       console.log("To keep the runner available after logging out and across reboot, run loginctl enable-linger.");
     }
   });
 }
 
-function checkProjectScope(paths: Paths, selected: string) {
-  for (const privatePath of [paths.root, paths.worktrees]) {
-    if (privatePath === selected || privatePath.startsWith(selected + "/") || selected.startsWith(privatePath + "/")) {
-      throw new RunnerError("Choose a project directory separate from the runner's local storage.");
-    }
+async function checkedIn(paths: Paths, manager: Service, id: string, version: string, since: number, waitMs = 45_000) {
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline && !controller.signal.aborted) {
+    const health = await readHealth(paths);
+    if (health?.id === id && health.mode === "service" && health.version === version && (health.checkedAt ?? 0) >= since &&
+        !health.error && await manager.running()) return true;
+    await wait(250);
   }
+  return false;
+}
+
+/** Brings the shared projects up to date and adds the repositories beside them. */
+async function share(paths: Paths, config: Config, named: Project[]) {
+  const removed = config.removed ?? [];
+  const forgets = (item: Project) => (entry: { path: string; repo?: string }) =>
+    entry.path === item.path || (entry.repo !== undefined && entry.repo === item.repo);
+  // Projects shared by release 0.1.x gain the GitHub name Context matches them by.
+  config.projects = await Promise.all(config.projects.map(async item => {
+    const fresh = await project(item.path).catch(() => undefined);
+    return fresh?.id === item.id ? fresh : item;
+  }));
+  for (const item of named) {
+    checkProjectScope(paths, item.path);
+    config.removed = (config.removed ?? []).filter(entry => !forgets(item)(entry));
+    if (!config.projects.some(existing => existing.id === item.id)) config.projects.push(item);
+  }
+  if (config.projects.length > targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
+  const found = await nearby(config.projects, item => removed.some(forgets(item)) || !separate(paths, item.path));
+  const added = found.slice(0, Math.max(0, nearbyLimit - config.projects.length));
+  config.projects.push(...added);
+  return { added: added.length, left: found.length - added.length };
+}
+
+function shared(config: Config, { added, left }: { added: number; left: number }) {
+  for (const item of config.projects) {
+    console.log(`  ${item.path}${item.description ? ` (${item.description})` : ""}`);
+  }
+  if (added) console.log(`${added === 1 ? "One repository was" : `${added} repositories were`} found beside your projects and shared.`);
+  if (left) {
+    console.log(`${left} more ${left === 1 ? "was" : "were"} found and not shared, to keep the list to ${nearbyLimit}. ` +
+      `To share one: ${line} add <folder>`);
+  }
+}
+
+/** Installs this version, keeps the sign-in and connection, and restarts the service between tasks. */
+async function update(paths: Paths, { named = [], name, fromService }: { named?: Project[]; name?: string; fromService?: string }) {
+  const version = await packageVersion();
+  if (fromService !== undefined && fromService !== version) {
+    throw new RunnerError(`This copy of the runner is version ${version}, not ${fromService}.`);
+  }
+  await management(paths, async () => {
+    const config = await requiredConfig(paths);
+    const launcher = await readLauncher(paths);
+    const installed = launcher && await releaseVersion(paths, launcher.release);
+    if (installed && compareVersions(installed, version) > 0) {
+      throw new RunnerError(`This runner already has version ${installed}, which is newer than ${version}.`);
+    }
+    if (name !== undefined) config.name = name;
+    const found = await share(paths, config, named);
+    if (installed !== version) await installRelease(paths);
+    await saveConfig(paths, config);
+    if (fromService !== undefined) {
+      console.log(`Installed Context Runner ${version}. The service restarts when no task is running.`);
+      return;
+    }
+    const manager = service(paths, config);
+    const health = await readHealth(paths);
+    const since = Date.now();
+    let waiting = false;
+    if (!await manager.running()) await manager.start();
+    else if (health?.version === version || health?.version) {
+      // Release 0.3.0 and later finish running turns, then restart into the installed release by themselves.
+      await manager.wake();
+      waiting = health.version !== version && busy(paths.journal);
+    } else if (!busy(paths.journal)) await manager.restart();
+    else {
+      await restartWhenIdle(paths, config.id, version);
+      waiting = true;
+    }
+    if (waiting) {
+      console.log(`A coding task is running. The runner moves to version ${version} when it finishes. You can close this terminal.`);
+    } else if (await checkedIn(paths, manager, config.id, version, since)) {
+      console.log(`Context Runner ${version} is running and checked in with Context. You stay connected. You can close this terminal.`);
+    } else {
+      const latest = await readHealth(paths);
+      throw new RunnerError(latest?.error ? `The background runner could not check in. ${latest.error}` :
+        `The background service did not check in with version ${version}. Run ${line} logs to see why.`);
+    }
+    console.log(`Automatic updates are ${config.autoUpdate === false ? "off" : "on"}.`);
+    console.log("Shared with Context:");
+    shared(config, found);
+    console.log(`To stop sharing a project: ${line} remove-project <folder>`);
+  });
+}
+
+/** A service from release 0.1.x cannot finish its turns before a restart, so a small process waits for it. */
+async function restartWhenIdle(paths: Paths, id: string, version: string) {
+  const launcher = await readLauncher(paths);
+  if (!launcher) throw new RunnerError("The runner's launcher is missing. Run the update again.");
+  const child = spawn(process.execPath, [resolve(paths.installed, launcher.release, "dist", "cli.js"),
+    "_restart-when-idle", paths.root, id, version], { stdio: "ignore", detached: true });
+  child.on("error", () => undefined);
+  child.unref();
+}
+
+async function waitAndRestart(paths: Paths, id: string, version: string) {
+  const deadline = Date.now() + 2 * 3_600_000;
+  while (Date.now() < deadline) {
+    const config = await readConfig(paths);
+    if (!config || config.id !== id || config.disconnecting) return;
+    if ((await readHealth(paths))?.version === version) return;
+    if (!busy(paths.journal)) {
+      await service(paths, config).restart();
+      return;
+    }
+    await wait(5_000);
+  }
+}
+
+function separate(paths: Paths, selected: string) {
+  return [paths.root, paths.worktrees].every(privatePath =>
+    privatePath !== selected && !privatePath.startsWith(selected + "/") && !selected.startsWith(privatePath + "/"));
+}
+
+function checkProjectScope(paths: Paths, selected: string) {
+  if (!separate(paths, selected)) throw new RunnerError("Choose a project directory separate from the runner's local storage.");
 }
 
 async function changeProject(paths: Paths, action: "add-project" | "remove-project", dir: string) {
@@ -189,13 +326,19 @@ async function changeProject(paths: Paths, action: "add-project" | "remove-proje
       }
       if (config.projects.length >= targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
       config.projects.push(selected);
+      config.removed = config.removed?.filter(item => item.path !== selected.path && (!item.repo || item.repo !== selected.repo));
     } else {
       if (!existing) throw new RunnerError("That project is not shared with Context.");
       config.projects = config.projects.filter(item => item.id !== selected.id);
+      // Updates and nearby discovery never share it, or another copy of its repository, again.
+      const repo = existing.repo ?? selected.repo;
+      config.removed = [...(config.removed ?? []).filter(item => item.path !== existing.path),
+        { path: existing.path, ...(repo ? { repo } : {}) }].slice(-500);
     }
     await saveConfig(paths, config);
     await service(paths, config).wake();
-    console.log(`${action === "add-project" ? "Sharing" : "Stopped sharing"} ${selected.path}.`);
+    console.log(`${action === "add-project" ? "Sharing" : "Stopped sharing"} ${selected.path}.` +
+      (action === "remove-project" ? " Updates will not share it again." : ""));
   });
 }
 
@@ -215,11 +358,28 @@ async function main([command, ...args]: string[]) {
     const installed = statePaths(resolve(args[0]));
     const config = await readConfig(installed);
     if (!config || config.disconnecting || config.id !== args[1]) return;
-    await run(installed, "service", config.id, controller.signal);
+    // The service manager starts the newly installed release when this process exits.
+    if (await run(installed, "service", config.id, controller.signal) === "restart") process.exit(0);
     return;
   }
+  if (command === "_restart-when-idle" && args.length === 3) return waitAndRestart(statePaths(resolve(args[0])), args[1], args[2]);
   const paths = statePaths();
   if (command === "connect") return connect(paths, args);
+  if (command === "update") {
+    const { values } = parseArgs({ args, options: { "from-service": { type: "string" } } });
+    return update(paths, { fromService: values["from-service"] });
+  }
+  if (command === "auto-update") {
+    if (args.length !== 1 || !["on", "off"].includes(args[0])) throw new RunnerError("Usage: context-runner auto-update <on|off>");
+    return management(paths, async () => {
+      const config = await requiredConfig(paths);
+      if (args[0] === "off") config.autoUpdate = false;
+      else delete config.autoUpdate;
+      await saveConfig(paths, config);
+      console.log(args[0] === "off" ? "Automatic updates are off. The runner stays on its version until you run update."
+        : "Automatic updates are on. The runner installs new releases when no task is running.");
+    });
+  }
   if (command === "add" || command === "add-project" || command === "remove-project") {
     if (args.length !== 1) throw new RunnerError(`Usage: context-runner ${command} <dir>`);
     return changeProject(paths, command === "add" ? "add-project" : command, args[0]);
@@ -236,11 +396,14 @@ async function main([command, ...args]: string[]) {
     const manager = service(paths, config);
     const health = await readHealth(paths);
     console.log(`${config.name} · ${label(config.kind)} · ${config.fullAccess ? "full access" : "workspace access"}`);
-    console.log(`Background service ${await manager.running() ? "running" : "stopped"} (${manager.name}).`);
+    const running = await manager.running();
+    console.log(`Background service ${running ? "running" : "stopped"} (${manager.name})` +
+      (running && health?.version ? `, version ${health.version}.` : "."));
+    console.log(`Automatic updates ${config.autoUpdate === false ? "off" : "on"}.`);
     if (health?.checkedAt) console.log(`Last Context check-in ${new Date(health.checkedAt).toISOString()}.`);
     if (health?.error) console.log(health.error);
     if (config.disconnecting) console.log("Disconnect is in progress.");
-    for (const item of config.projects) console.log(`  ${item.path}`);
+    for (const item of config.projects) console.log(`  ${item.path}${item.description ? ` (${item.description})` : ""}`);
     return;
   }
   if (command === "logs") return service(paths, await requiredConfig(paths)).logs();

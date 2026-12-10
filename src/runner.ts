@@ -10,6 +10,8 @@ import { checkSessionDirectory, workingDirectory, writableGitDirectories, type P
 import { RunnerError, threadLimit, version, type Command, type Report, type Synced, type Sync } from "./protocol.js";
 import { privateDirectory, removeFile, writeAtomic } from "./secrets.js";
 import { readConfig, type Health, type Paths } from "./state.js";
+import { failedToStart, markHealthy, ownRelease, packageVersion, pruneReleases, readLauncher, releaseVersion, writeLauncher } from "./release.js";
+import { SelfUpdate } from "./updater.js";
 
 type StopReason = "shutdown" | "cancel" | "withdrawn";
 type Active = { controller: AbortController; promise: Promise<void>; target: string; session?: string };
@@ -66,6 +68,10 @@ export class Runner {
   private active = new Set<Active>();
   private pending = new Map<string, { command: Command; until: number; expiresAt: number }>();
   readonly pulse = new PollWake();
+  /** Set when a new release is waiting: running turns finish, and no new turn starts before the restart. */
+  draining = false;
+
+  get running() { return this.active.size; }
 
   constructor(private paths: Paths, private journal: Journal, private transport: Transport) {}
 
@@ -108,7 +114,7 @@ export class Runner {
     if (!config || config.disconnecting) return;
     process.env.PATH = config.path;
     const approved = new Map(config.projects.map(project => [project.id, project]));
-    const workspaces = config.projects.map(({ id, name }) => ({ id, name }));
+    const workspaces = config.projects.map(({ id, name, description }) => ({ id, name, ...(description ? { description } : {}) }));
     const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces,
       runOptions: { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true },
     } as const;
@@ -206,7 +212,7 @@ export class Runner {
         continue;
       }
       // A command can wait locally within its server lease. Context redelivers an unacknowledged lease after restart.
-      if (this.active.size >= concurrentTurns || active ||
+      if (this.draining || this.active.size >= concurrentTurns || active ||
           (session && this.journal.hasReportFor(session.id))) continue;
       this.pending.delete(command.outboxId);
       const claim = this.journal.begin(command);
@@ -294,11 +300,59 @@ export class Runner {
   }
 }
 
-export async function run(paths: Paths, mode: Health["mode"], id: string, signal: AbortSignal) {
+/** Self-update, health and restart for a service that runs from an installed release. */
+class Release {
+  private checking?: Promise<boolean>;
+  private marked = false;
+
+  private constructor(private paths: Paths, readonly own: string, private updater: SelfUpdate) {}
+
+  static async start(paths: Paths, updater: (version: string) => SelfUpdate) {
+    const own = await ownRelease(paths);
+    if (!own) return undefined;
+    const release = new Release(paths, own, updater(await packageVersion()));
+    const launcher = await readLauncher(paths);
+    if (launcher && launcher.release !== own && await failedToStart(paths, launcher.release)) {
+      // The launcher gave way to this release. Keep it, and try the newer one again after a back-off.
+      console.warn(`Context Runner ${await releaseVersion(paths, launcher.release) ?? "update"} could not start. This version keeps running.`);
+      await release.updater.recordFailedStart();
+      await writeLauncher(paths, { release: own });
+    }
+    await release.updater.begin();
+    return release;
+  }
+
+  /** Called after each check-in attempt. True when the service should exit so its manager starts the new release. */
+  async next(runner: Runner, autoUpdate: boolean, signal: AbortSignal) {
+    if (!this.marked) {
+      await markHealthy(this.paths, this.own);
+      await pruneReleases(this.paths, [this.own, (await readLauncher(this.paths))?.release]);
+      this.marked = true;
+    }
+    if (!this.checking && !runner.draining && autoUpdate && !runner.running && await this.updater.due()) {
+      this.checking = this.updater.check(signal).finally(() => {
+        this.checking = undefined;
+        runner.pulse.request();
+      });
+    }
+    if (this.checking) return false;
+    if ((await readLauncher(this.paths))?.release !== this.own) runner.draining = true;
+    return runner.draining && !runner.running;
+  }
+
+  async stop() { await this.checking?.catch(() => undefined); }
+}
+
+/** Runs until the signal stops it. Returns "restart" when a newly installed release should take over. */
+export async function run(
+  paths: Paths, mode: Health["mode"], id: string, signal: AbortSignal,
+  updater = (version: string) => new SelfUpdate(paths, version),
+): Promise<"restart" | undefined> {
   const unlock = lock(paths.serviceLock);
   if (!unlock) throw new RunnerError("The background runner is already running. Stop its service before using foreground mode.");
   let journal: Journal | undefined;
   let runner: Runner | undefined;
+  let release: Release | undefined;
   let checkedAt: number | undefined;
   let connectionId: string | undefined;
   let retry = 0;
@@ -309,10 +363,12 @@ export async function run(paths: Paths, mode: Health["mode"], id: string, signal
     if (!config || config.id !== id || config.disconnecting) return;
     const raw = await paths.secrets.read();
     if (!raw) throw new RunnerError("Run context-runner connect first.");
+    const version = await packageVersion();
     await privateDirectory(paths.spool, true);
     journal = new Journal(paths.journal);
     runner = new Runner(paths, journal, new McpClient(fetch, loadConnection(raw), value => paths.secrets.write(JSON.stringify(value))));
     await runner.recover();
+    if (mode === "service") release = await Release.start(paths, updater);
     process.on("SIGHUP", runner.pulse.request);
     while (!signal.aborted) {
       let error: RunnerError | undefined;
@@ -328,7 +384,7 @@ export async function run(paths: Paths, mode: Health["mode"], id: string, signal
         if (error.definitive) await runner.stop("withdrawn");
       }
       if (!error || lastError !== error.message) {
-        await writeAtomic(paths.status, JSON.stringify({ id, mode, pid: process.pid, checkedAt, connectionId, error: error?.message }));
+        await writeAtomic(paths.status, JSON.stringify({ id, mode, version, pid: process.pid, checkedAt, connectionId, error: error?.message }));
         if (error) console.warn(error.message);
         else if (!logged || lastError) {
           console.log("Context check-in succeeded.");
@@ -336,6 +392,11 @@ export async function run(paths: Paths, mode: Health["mode"], id: string, signal
         }
       }
       lastError = error?.message;
+      const current = await readConfig(paths);
+      if (release && current && await release.next(runner, current.autoUpdate !== false, signal)) {
+        console.log("Restarting to run the newly installed Context Runner.");
+        return "restart";
+      }
       const delay = error?.retryAfterMs ?? (error?.definitive ? 60_000 : error ? 2_000 * retry : interval);
       await runner.pulse.wait(delay, signal, error?.retryAfterMs === undefined && !error?.definitive);
     }
@@ -344,6 +405,7 @@ export async function run(paths: Paths, mode: Health["mode"], id: string, signal
       process.off("SIGHUP", runner.pulse.request);
       await runner.stop("shutdown");
     }
+    await release?.stop();
     journal?.close();
     unlock();
   }

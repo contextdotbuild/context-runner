@@ -41,7 +41,7 @@ test("check-in sends the runner's version and the sandbox it enforces, and keeps
   const { runner, state } = await fixture(t);
   await runner.tick(signal());
   assert.equal(state.syncs.at(-1).runnerVersion, "0.3.1");
-  assert.deepEqual(state.syncs.at(-1).abilities, readOnlyCommands ? ["read_only", "sandbox"] : ["sandbox"]);
+  assert.deepEqual(state.syncs.at(-1).abilities, ["read_only", "sandbox"]);
   // Both check-ins of a tick carry them, so Context never clears them between the two.
   assert.ok(state.syncs.every(sync => sync.runnerVersion === "0.3.1"));
 
@@ -57,21 +57,22 @@ test("check-in sends the runner's version and the sandbox it enforces, and keeps
 });
 
 test("a runner with full access does not claim a sandbox", async t => {
-  assert.deepEqual(abilities(true), readOnlyCommands ? ["read_only"] : []);
+  assert.deepEqual(abilities(true), ["read_only"]);
   const { runner, state } = await fixture(t, { fullAccess: true });
   await runner.tick(signal());
   assert.equal(state.syncs.at(-1).abilities.includes("sandbox"), false);
 });
 
-test("the runner claims read-only runs only once it reads the field Context sends", () => {
+test("the runner reads `readOnly: true` on starts and follow-ups, and says it takes read-only commands", () => {
   const start = command("target");
   const parse = fields => parseSync({ contractVersion: 1, connectionId: "c", disabledTargetIds: [], commands: [{ ...start, ...fields }] }, 1).commands[0];
   assert.equal(parse({ [readOnlyField]: true }).readOnly, true);
   assert.equal("readOnly" in parse({ [readOnlyField]: false }), false);
   assert.equal("readOnly" in parse({}), false);
   assert.throws(() => parse({ [readOnlyField]: "yes" }), /invalid coding command/);
-  // Until Back Office defines the field, Context cannot skip a card because of this runner.
-  assert.equal(readOnlyCommands, false);
+  assert.equal(parse({ kind: "message", externalThreadId: "thread-1", title: undefined, readOnly: true }).readOnly, true);
+  assert.equal(readOnlyField, "readOnly");
+  assert.equal(readOnlyCommands, true);
 });
 
 test("a read-only Claude Code run has only tools that read, and no shell, edits, web or extra folders, even with full access", () => {
@@ -150,4 +151,23 @@ test("a read-only start fetches the remote first and reads the current code in a
   assert.ok((await writeRun).args.includes('default_permissions="context_runner"'));
   // The person's own checkout is not moved.
   assert.equal((await git(work, "rev-parse", "HEAD")).stdout.trim(), local);
+});
+
+test("a read-only follow-up to a session started for writing runs that turn read-only", async t => {
+  const { target, shim, state, runner, journal } = await fixture(t);
+  const write = command(target.id, { text: "Fix it" });
+  state.commands.push(write);
+  await runner.tick(signal());
+  const first = await until(() => journal.reports().find(row => row.report.outboxId === write.outboxId && row.report.summary)?.report);
+  const read = command(target.id, { kind: "message", externalThreadId: first.externalThreadId, title: undefined, readOnly: true, text: "What changed?" });
+  state.commands.push(read);
+  await runner.tick(signal());
+  await until(() => journal.reports().some(row => row.report.outboxId === read.outboxId && row.report.summary));
+  const tape = await readTape(shim.tape);
+  const [started, followed] = ["Fix it", "What changed?"].map(text => tape.find(item => item.input === text));
+  assert.ok(started.args.includes('default_permissions="context_runner"'));
+  assert.equal(followed.resume, true);
+  assert.equal(followed.cwd, started.cwd);
+  assert.ok(followed.args.includes('default_permissions="context_runner_read"'));
+  assert.equal(followed.args.includes("--add-dir"), false);
 });

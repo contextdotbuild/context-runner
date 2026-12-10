@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -40,7 +41,7 @@ export class Service {
     readonly platform: System,
     readonly id: string,
     private paths: Paths,
-    private node = process.execPath,
+    private node = stableNode(process.execPath),
     private run: Run = systemRun,
     home = homedir(),
     uid = process.getuid?.(),
@@ -52,8 +53,8 @@ export class Service {
       join(home, "Library", "LaunchAgents", this.name + ".plist");
   }
 
-  render() {
-    const args = [this.node, this.paths.launcher, "_service", this.paths.root, this.id];
+  render(node = this.node) {
+    const args = [node, this.paths.launcher, "_service", this.paths.root, this.id];
     if (this.platform === "linux") {
       return [
         "[Unit]", "Description=Context coding runner", "StartLimitIntervalSec=0", "",
@@ -107,17 +108,28 @@ export class Service {
     return raw?.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
   }
 
-  /** Writes the service file again when the Node.js it starts is gone, as after a Homebrew upgrade. True if it did. */
-  async heal() {
+  /**
+   * The Node.js the service file should start instead of the one it names, if any: Homebrew's lasting `opt` path
+   * for a versioned Cellar path, or this Node.js when the one it names is gone.
+   */
+  async repairTarget() {
     const node = await this.installedNode();
-    if (!node || node === this.node || await lstat(node).then(() => true, () => false)) return false;
-    // The service cannot be running without its program, so taking it out of launchd stops nothing.
+    if (!node) return undefined;
+    if (!await lstat(node).then(() => true, () => false)) return node === this.node ? undefined : this.node;
+    const lasting = stableNode(node);
+    return lasting === node ? undefined : lasting;
+  }
+
+  /**
+   * Writes the service file again to start `node`. On macOS this takes the service out of launchd, which stops
+   * a process still running from a deleted program, so call it only when no task is running.
+   */
+  async repair(node: string) {
     if (this.platform === "darwin") await this.launchctl("bootout", `${this.domain}/${this.name}`);
-    await writeAtomic(this.file, this.render());
+    await writeAtomic(this.file, this.render(node));
     if (this.platform === "linux" && !(await this.systemctl("daemon-reload")).ok) {
       throw new RunnerError("systemd could not reload the runner's service. Run the update again.");
     }
-    return true;
   }
 
   /** Starts the service, writing its file again if it is gone. */
@@ -203,4 +215,19 @@ export function system() {
     process.env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
   }
   return process.platform;
+}
+
+/**
+ * Homebrew deletes a Node.js version's Cellar folder when it upgrades, and keeps `<prefix>/opt/<formula>` pointing at
+ * the current version. A service that names the `opt` path survives the upgrade. Other paths are kept as they are.
+ */
+export function stableNode(node: string) {
+  const cellar = /^(.+)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(node);
+  if (!cellar) return node;
+  const lasting = `${cellar[1]}/opt/${cellar[2]}/bin/node`;
+  try {
+    return realpathSync(lasting) === realpathSync(node) ? lasting : node;
+  } catch {
+    return node;
+  }
 }

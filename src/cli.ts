@@ -248,19 +248,24 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
       return;
     }
     const manager = service(paths, config);
-    if (await manager.heal()) console.log("The background service now starts with the Node.js this update ran with.");
+    const repair = await manager.repairTarget();
     const health = await readHealth(paths);
     const since = Date.now();
     const running = await manager.running();
     let waiting = false;
-    if (!running) await manager.start();
-    else if (busy(paths.journal)) {
+    if (running && busy(paths.journal)) {
       waiting = true;
       // Release 0.3.0 and later finish running turns, then restart into the installed release by themselves.
-      if (health?.version) await manager.wake();
-      else await restartWhenIdle(paths, config.id, version);
-    } else if (health?.version) await manager.wake();
-    else await manager.restart();
+      // A 0.1.x service, or a service file to repair, waits for a small process that acts once no task runs.
+      if (health?.version && !repair) await manager.wake();
+      else await restartWhenIdle(paths, config.id, version, repair !== undefined);
+    } else {
+      if (repair) await manager.repair(repair);
+      if (!running || (repair && manager.platform === "darwin")) await manager.start();
+      else if (health?.version && !repair) await manager.wake();
+      else await manager.restart();
+    }
+    if (repair) console.log("The background service now starts Node.js from a path that lasts across Node.js upgrades.");
     if (waiting) {
       console.log(`A coding task is running. The runner moves to version ${version} when it finishes. You can close this terminal.`);
     } else if (await checkedIn(paths, manager, config.id, version, since, running ? health?.pid : undefined)) {
@@ -278,23 +283,29 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
 }
 
 /** A service from release 0.1.x cannot finish its turns before a restart, so a small process waits for it. */
-async function restartWhenIdle(paths: Paths, id: string, version: string) {
+async function restartWhenIdle(paths: Paths, id: string, version: string, repair: boolean) {
   const launcher = await readLauncher(paths);
   if (!launcher) throw new RunnerError("The runner's launcher is missing. Run the update again.");
   const child = spawn(process.execPath, [resolve(paths.installed, launcher.release, "dist", "cli.js"),
-    "_restart-when-idle", paths.root, id, version], { stdio: "ignore", detached: true });
+    "_restart-when-idle", paths.root, id, version, ...(repair ? ["--repair"] : [])], { stdio: "ignore", detached: true });
   child.on("error", () => undefined);
   child.unref();
 }
 
-async function waitAndRestart(paths: Paths, id: string, version: string) {
+async function waitAndRestart(paths: Paths, id: string, version: string, repair: boolean) {
   const deadline = Date.now() + 2 * 3_600_000;
   while (Date.now() < deadline) {
     const config = await readConfig(paths);
     if (!config || config.id !== id || config.disconnecting) return;
-    if ((await readHealth(paths))?.version === version) return;
+    if (!repair && (await readHealth(paths))?.version === version) return;
     if (!busy(paths.journal)) {
-      await service(paths, config).restart();
+      const manager = service(paths, config);
+      const target = repair ? await manager.repairTarget() : undefined;
+      if (target) await manager.repair(target);
+      // launchd starts a service again from its file; kickstart only restarts one it still has.
+      if (target || (await readHealth(paths))?.version !== version) {
+        await (manager.platform === "darwin" ? manager.start() : manager.restart());
+      }
       return;
     }
     await wait(5_000);
@@ -363,7 +374,9 @@ async function main([command, ...args]: string[]) {
     if (await run(installed, "service", config.id, controller.signal) === "restart") process.exit(0);
     return;
   }
-  if (command === "_restart-when-idle" && args.length === 3) return waitAndRestart(statePaths(resolve(args[0])), args[1], args[2]);
+  if (command === "_restart-when-idle" && (args.length === 3 || (args.length === 4 && args[3] === "--repair"))) {
+    return waitAndRestart(statePaths(resolve(args[0])), args[1], args[2], args.length === 4);
+  }
   const paths = statePaths();
   if (command === "connect") return connect(paths, args);
   if (command === "update") {

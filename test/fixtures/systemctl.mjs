@@ -26,6 +26,9 @@ async function supervise(unit) {
   const start = () => {
     const [program, ...rest] = execStart(unit);
     child = spawn(program, rest, { stdio: ["ignore", "inherit", "inherit"] });
+    // Like systemd with Restart=always, a missing program is tried again until the unit is fixed.
+    child.once("error", () => { if (!stopping) setTimeout(start, 300); });
+    if (!child.pid) return;
     writeFileSync(file(unit, "pid"), String(child.pid));
     child.once("exit", () => {
       rmSync(file(unit, "pid"), { force: true });

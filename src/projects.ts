@@ -25,11 +25,32 @@ export function githubName(remote: string) {
   return match && match[1] !== "." && match[2] !== "." ? `${match[1]}/${match[2]}` : undefined;
 }
 
-async function repository(path: string, commonDir: string) {
+/** A remote address without credentials, so copies cloned the same way match. Only ever stored as a hash. */
+export function remoteKey(remote: string) {
+  const text = remote.trim();
+  if (!text) return undefined;
+  const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)(.+)$/.exec(text);
+  const url = scp ? undefined : URL.parse(text);
+  const [host, path] = scp ? [scp[1], scp[2]] : url?.host ? [url.host, url.pathname] : [undefined, text];
+  const address = (host ? host.toLowerCase() + "/" : "") + path.replace(/^\/+|\/+$/g, "").replace(/\.git$/i, "");
+  return "remote:" + createHash("sha256").update(address).digest("hex");
+}
+
+/** Git prints `--git-common-dir` relative to where it ran in older releases, so resolve it here. */
+async function gitPath(cwd: string, flag: "--git-common-dir" | "--absolute-git-dir", signal?: AbortSignal) {
+  const value = (await git(cwd, ["rev-parse", flag], signal)).stdout.replace(/\r?\n$/, "");
+  if (!value || value.startsWith("-") || value.includes("\0")) throw new RunnerError("Git did not name the repository folder.");
+  return resolve(cwd, value);
+}
+
+async function repository(path: string) {
   const remote = await git(path, ["config", "--get", "remote.origin.url"]).then(result => result.stdout.trim(), () => "");
   const github = githubName(remote);
   if (github) return { repo: "github:" + github.toLowerCase(), description: `GitHub repository ${github}` };
-  return { repo: "git:" + await realpath(commonDir).catch(() => commonDir) };
+  const byRemote = remoteKey(remote);
+  if (byRemote) return { repo: byRemote };
+  const commonDir = await gitPath(path, "--git-common-dir").catch(() => undefined);
+  return commonDir ? { repo: "git:" + await realpath(commonDir).catch(() => commonDir) } : {};
 }
 
 export async function project(input: string): Promise<Project> {
@@ -37,15 +58,17 @@ export async function project(input: string): Promise<Project> {
   if (!directory || directory === "/" || !(await stat(directory)).isDirectory()) {
     throw new RunnerError("Choose an existing project directory.");
   }
-  const [top, commonDir] = await git(directory, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
-    .then(result => result.stdout.split(/\r?\n/), () => []);
+  // `--show-toplevel` is absolute in every Git this runner supports. `--path-format` needs Git 2.31.
+  const top = await git(directory, ["rev-parse", "--show-toplevel"])
+    .then(result => result.stdout.replace(/\r?\n$/, ""), () => undefined)
+    .then(value => value?.startsWith("/") ? value : undefined);
   const path = top ? await realpath(top) : directory;
   return {
     path,
     id: "dir_" + createHash("sha256").update(path).digest("hex"),
     name: basename(path).trim().slice(0, 256) || "Project",
     git: top !== undefined,
-    ...(top && commonDir ? await repository(path, commonDir) : {}),
+    ...(top ? await repository(path) : {}),
   };
 }
 
@@ -69,8 +92,8 @@ export async function nearby(shared: Project[], skip: (item: Project) => boolean
         if (!dotGit || known.has(path)) return;
         const item = await project(path).catch(() => undefined);
         if (!item?.git || !item.repo || item.path !== path || known.has(item.repo) || skip(item)) return;
-        const used = await git(path, ["rev-parse", "--path-format=absolute", "--git-dir"])
-          .then(result => stat(join(result.stdout.trim(), "index")), () => undefined)
+        const used = await gitPath(path, "--absolute-git-dir")
+          .then(dir => stat(join(dir, "index")), () => undefined)
           .then(info => info?.mtimeMs ?? 0, () => 0);
         const copies = found.get(item.repo) ?? [];
         copies.push({ item, main: dotGit.isDirectory(), used });
@@ -127,12 +150,9 @@ export async function writableGitDirectories(cwd: string, stateRoot: string): Pr
   const found: string[] = [];
   const root = await realpath(stateRoot).catch(() => stateRoot);
   const rootPrefix = root.endsWith("/") ? root : `${root}/`;
-  for (const flag of ["--git-common-dir", "--git-dir"]) {
+  for (const flag of ["--git-common-dir", "--absolute-git-dir"] as const) {
     try {
-      const result = await git(cwd, ["rev-parse", "--path-format=absolute", flag]);
-      const path = result.stdout.trim();
-      if (!path.startsWith("/") || path.includes("\0")) continue;
-      const resolved = await realpath(path);
+      const resolved = await realpath(await gitPath(cwd, flag));
       if (resolved === root || resolved.startsWith(rootPrefix) || found.includes(resolved)) continue;
       found.push(resolved);
     } catch { /* Not a git checkout, or git metadata is gone. */ }
@@ -152,8 +172,7 @@ export async function checkSessionDirectory(target: Project, cwd: string, workRo
   if (!target.git && cwd === target.path) return;
   if (target.git && cwd.startsWith(workRoot + "/")) {
     const roots = await Promise.all([cwd, target.path].map(path =>
-      git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], signal)
-        .then(value => value.stdout.trim(), () => undefined)));
+      gitPath(path, "--git-common-dir", signal).then(value => realpath(value), () => undefined)));
     if (roots[0] && roots[0] === roots[1]) return;
   }
   throw new RunnerError("The native session's original workspace is unavailable.");

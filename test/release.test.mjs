@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fullReportLimit, outputDecoder, reportText, summaryLimit } from "../dist/adapters.js";
 import { McpClient } from "../dist/mcp.js";
 import { authorize } from "../dist/oauth.js";
-import { githubName, nearby, nearbyLimit, project } from "../dist/projects.js";
+import { checkSessionDirectory, githubName, nearby, nearbyLimit, project, remoteKey, writableGitDirectories } from "../dist/projects.js";
 import { compareVersions, installRelease, readLauncher, releaseVersion, writeLauncher } from "../dist/release.js";
 import { privateDirectory } from "../dist/secrets.js";
 import { statePaths } from "../dist/state.js";
@@ -114,6 +115,49 @@ test("nearby repositories are shared once each, never from the home folder, and 
   assert.deepEqual(await nearby([inHome], () => false, home), []);
   assert.deepEqual(await nearby([await project(home)], () => false, join(home, "Code")), []);
   assert.ok(nearbyLimit < 100);
+});
+
+test("copies cloned through an SSH host alias or another host count once, keyed without credentials", async t => {
+  const root = await realpath(await temporary(t));
+  const work = join(root, "home", "Code", "work");
+  const anchor = await project(await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git"));
+  await repo(join(work, "accrue-api"), "git@github-work:rockets-hq/accrue-api.git");
+  await repo(join(work, "accrue-api-2"), "github-work:rockets-hq/accrue-api");
+  await repo(join(work, "ledger"), "https://deploy:fixture-token@gitlab.example.test/rockets/ledger.git");
+  await repo(join(work, "ledger-copy"), "https://gitlab.example.test/rockets/ledger/");
+  await repo(join(work, "scratch"));
+  const found = await nearby([anchor], () => false, join(root, "home"));
+  assert.equal(found.length, 3);
+  assert.deepEqual(found.map(item => item.name.replace(/-(2|copy)$/, "")).sort(), ["accrue-api", "ledger", "scratch"]);
+  assert.ok(found.every(item => item.description === undefined), "only github.com remotes get a GitHub name");
+  for (const item of found) assert.doesNotMatch(item.repo, /fixture-token|deploy|gitlab|github-work/);
+  assert.equal(remoteKey("https://deploy:fixture-token@gitlab.example.test/rockets/ledger.git"), remoteKey("https://GitLab.example.test/rockets/ledger"));
+  assert.equal(remoteKey(""), undefined);
+});
+
+test("projects work with a Git older than 2.31, which echoes --path-format back instead of failing", async t => {
+  const root = await realpath(await temporary(t));
+  const bin = join(root, "old-git");
+  await mkdir(bin);
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  // Git 2.25 prints an unknown rev-parse option back as a line and carries on.
+  await writeFile(join(bin, "git"), `#!/bin/sh\nfor arg in "$@"; do case "$arg" in --path-format*) echo "$arg"; echo "used --path-format" >> "${join(root, "calls")}";; esac; done\nexec "${realGit}" "$@"\n`);
+  await chmod(join(bin, "git"), 0o700);
+  const previous = process.env.PATH;
+  process.env.PATH = bin + ":" + previous;
+  t.after(() => { process.env.PATH = previous; });
+  const work = join(root, "home", "Code", "work");
+  const mobile = await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git");
+  const api = await repo(join(work, "accrue-api"), "git@github-work:rockets-hq/accrue-api.git");
+  await git(api, "worktree", "add", "-q", "--detach", join(root, "linked"));
+  const anchor = await project(mobile);
+  assert.equal(anchor.path, mobile);
+  assert.equal(anchor.git, true);
+  assert.deepEqual((await nearby([anchor], () => false, join(root, "home"))).map(item => item.path), [api]);
+  const dirs = await writableGitDirectories(join(root, "linked"), join(root, "state"));
+  assert.deepEqual(dirs, [join(api, ".git"), join(api, ".git", "worktrees", "linked")]);
+  await checkSessionDirectory(await project(api), join(root, "linked"), root, AbortSignal.timeout(4000));
+  await assert.rejects(readFile(join(root, "calls"), "utf8"), { code: "ENOENT" }, "the runner never asks Git for --path-format");
 });
 
 test("versions compare as releases and self-update only ever picks a newer plain release tag", () => {

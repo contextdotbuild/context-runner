@@ -6,7 +6,7 @@ import { delimiter, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isReasoningLevel, record, RunnerError, type RunnerKind, type Report, type StartOptions } from "./protocol.js";
 
-type Outcome = Pick<Report, "status" | "summary" | "prUrl">;
+type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl">;
 type DecoderCallbacks = { session: (id: string) => void; result: (outcome: Outcome) => void };
 type TurnOptions = {
   kind: RunnerKind;
@@ -110,15 +110,42 @@ function parseJson(text: string) {
   try { return record(JSON.parse(text)); } catch { return {}; }
 }
 
+/** The longest summary Context shows in the conversation. */
+export const summaryLimit = 7_500;
+/** The longest whole report Context keeps beside a cut summary. */
+export const fullReportLimit = 200_000;
+
 function summaryText(text: unknown, fallback?: string) {
   if (typeof text !== "string") return fallback;
-  const value = text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim().slice(0, 3800).trimEnd();
-  return value || fallback;
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim() || fallback;
 }
 
-function success(text: string | undefined): Outcome {
-  const prUrl = text?.match(prPattern)?.[0];
-  return { status: prUrl ? "pr_opened" : "idle", summary: text ?? "The coding turn finished.", prUrl };
+const count = (value: number) => value.toLocaleString("en-US");
+// Keep whole UTF-16 pairs at a cut.
+const before = (text: string, end: number) => text.slice(0, /[\ud800-\udbff]/.test(text[end - 1] ?? "") ? end - 1 : end);
+const after = (text: string, start: number) => text.slice(/[\udc00-\udfff]/.test(text[start] ?? "") ? start + 1 : start);
+
+/** A report Context can show, and the whole report beside it when it had to be cut. */
+export function reportText(text: string): Pick<Report, "summary" | "fullReport"> {
+  if (text.length <= summaryLimit) return { summary: text };
+  // Keep the opening and the end, where a report usually states its result.
+  const notice = (left: number) => `\n\n[This report was cut. ${count(left)} of its ${count(text.length)} characters are left out here.]\n\n`;
+  const room = summaryLimit - notice(text.length).length;
+  const head = before(text, Math.floor(room * 0.4)).trimEnd();
+  const tail = after(text, text.length - (room - Math.floor(room * 0.4))).trimStart();
+  const summary = head + notice(text.length - head.length - tail.length) + tail;
+  if (text.length <= fullReportLimit) return { summary, fullReport: text };
+  const ending = `\n\n[This report was cut at ${count(fullReportLimit)} of its ${count(text.length)} characters.]`;
+  return { summary, fullReport: before(text, fullReportLimit - ending.length) + ending };
+}
+
+function ended(status: "idle" | "failed", text: string): Outcome {
+  const prUrl = status === "idle" ? text.match(prPattern)?.[0] : undefined;
+  return { status: prUrl ? "pr_opened" : status, ...reportText(text), prUrl };
+}
+
+function success(text: string | undefined) {
+  return ended("idle", text ?? "The coding turn finished.");
 }
 
 export function outputDecoder(kind: RunnerKind, expected: string | undefined, callbacks: DecoderCallbacks) {
@@ -148,7 +175,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
     }
     if (event.type === "error") failure = summaryText(event.message);
     if (event.type === "turn.failed") {
-      finish({ status: "failed", summary: summaryText(record(event.error).message, failure ?? "Codex could not complete the turn.") });
+      finish(ended("failed", summaryText(record(event.error).message, failure ?? "Codex could not complete the turn.")!));
     }
     if (event.type === "turn.completed") {
       if (!observed) throw new RunnerError("Codex finished without confirming a native session ID.");
@@ -168,7 +195,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
         if (data.session_id !== undefined || !failed) attach(data.session_id);
         const errors = Array.isArray(data.errors) ? data.errors.filter(error => typeof error === "string").join("\n") : undefined;
         const outcome = failed
-          ? { status: "failed" as const, summary: summaryText(errors || data.result, "Claude Code could not complete the turn.") }
+          ? ended("failed", summaryText(errors || data.result, "Claude Code could not complete the turn.")!)
           : success(summaryText(data.result));
         finish(outcome);
         return;

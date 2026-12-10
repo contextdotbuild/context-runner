@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { RunnerError, version, type Command, type Report } from "./protocol.js";
 
@@ -23,7 +24,7 @@ export type Claim = {
   title: string;
   spoolId: string;
 };
-type Outcome = Pick<Report, "status" | "summary" | "prUrl" | "question">;
+type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl" | "question">;
 
 export class Journal {
   private db: DatabaseSync;
@@ -179,4 +180,19 @@ export function lock(path: string) {
     throw error;
   }
   return () => db.close();
+}
+
+/** True while a claimed turn has not finished. Read beside a running service, including one from release 0.1.x. */
+export function busy(path: string) {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  if (!existsSync(path)) return false;
+  let db: InstanceType<typeof DatabaseSync>;
+  try { db = new DatabaseSync(path, { readOnly: true }); } catch { return true; }
+  try {
+    return Boolean(db.prepare("SELECT 1 FROM claims WHERE phase != 'finished' LIMIT 1").get());
+  } catch {
+    return true;
+  } finally {
+    db.close();
+  }
 }

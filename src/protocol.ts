@@ -2,7 +2,7 @@ export const version = 1;
 export const targetLimit = 100;
 export const threadLimit = 50;
 export type RunnerKind = "claude_code" | "codex";
-export type Workspace = { id: string; name: string };
+export type Workspace = { id: string; name: string; description?: string };
 export type OpenThread = {
   externalThreadId: string;
   title: string;
@@ -34,6 +34,8 @@ export type Report = {
   externalThreadId?: string;
   status: "running" | "idle" | "waiting_for_input" | "pr_opened" | "failed" | "cancelled";
   summary?: string;
+  /** The whole report when the summary was cut. Context may not accept this field yet. */
+  fullReport?: string;
   question?: string;
   prUrl?: string;
 };

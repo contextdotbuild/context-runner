@@ -1,11 +1,10 @@
 import { execFile, spawn } from "node:child_process";
-import { chmod, cp, lstat, mkdir, readFile, rename } from "node:fs/promises";
+import { lstat, mkdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { RunnerError } from "./protocol.js";
-import { missing, privateDirectory, removeFile, writeAtomic } from "./secrets.js";
+import { missing, removeFile, writeAtomic } from "./secrets.js";
 import type { Paths } from "./state.js";
 
 export type System = "linux" | "darwin";
@@ -96,6 +95,26 @@ export class Service {
     }
   }
 
+  /** Starts the service, writing its file again if it is gone. */
+  async start() {
+    if (!await lstat(this.file).then(() => true, error => { if (!missing(error)) throw error; return false; })) return this.install();
+    if (this.platform === "linux") {
+      if ((await this.systemctl("daemon-reload")).ok && (await this.systemctl("enable", "--now", this.name)).ok) return;
+      throw new RunnerError("Could not start the systemd user service. Run systemctl --user status and check that a user session is available.");
+    }
+    if (await this.enabled()) return this.restart();
+    if (!(await this.launchctl("bootstrap", this.domain, this.file)).ok) {
+      throw new RunnerError("Could not start the macOS LaunchAgent. Run this in a signed-in macOS desktop session.");
+    }
+  }
+
+  /** Stops the running process and starts the installed release in its place. */
+  async restart() {
+    const result = this.platform === "linux" ? await this.systemctl("restart", this.name)
+      : await this.launchctl("kickstart", "-k", `${this.domain}/${this.name}`);
+    if (!result.ok) throw new RunnerError("Could not restart the background service. Run the update again.");
+  }
+
   async enabled() {
     if (this.platform === "darwin") {
       const result = await this.launchctl("print", `${this.domain}/${this.name}`);
@@ -159,19 +178,4 @@ export function system() {
     process.env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
   }
   return process.platform;
-}
-
-export async function installLauncher(paths: Paths) {
-  const from = dirname(fileURLToPath(import.meta.url));
-  const manifest = JSON.parse(await readFile(join(from, "..", "package.json"), "utf8")) as { version: string };
-  if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(manifest.version)) throw new RunnerError("The runner package version is invalid.");
-  const release = join(paths.installed, manifest.version);
-  await privateDirectory(paths.installed, true);
-  const temporary = release + ".installing";
-  await mkdir(temporary, { mode: 0o700 });
-  await cp(from, join(temporary, "dist"), { recursive: true });
-  await writeAtomic(join(temporary, "package.json"), JSON.stringify({ type: "module", version: manifest.version }));
-  await rename(temporary, release);
-  await writeAtomic(paths.launcher, `#!/usr/bin/env node\nimport "./installed/${manifest.version}/dist/cli.js";\n`);
-  await chmod(paths.launcher, 0o700);
 }

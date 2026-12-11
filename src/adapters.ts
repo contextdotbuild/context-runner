@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access, readFile, stat } from "node:fs/promises";
 import { closeSync, constants, openSync, fstatSync, fsyncSync, readSync } from "node:fs";
@@ -50,11 +50,41 @@ function modelArgs(flag: string, model: string | undefined) {
 
 const gitHosts = ["github.com", "*.github.com", "ssh.github.com", "gitlab.com", "*.gitlab.com", "registry.npmjs.org", "*.npmjs.org"];
 
+/** The environment a coding CLI runs in: the approved PATH, without the caller's nested-provider and Git routing variables. */
+function cliEnv(path: string) {
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: path };
+  delete env.CLAUDECODE;
+  delete env.CLAUDE_CODE_ENTRYPOINT;
+  for (const key of Object.keys(env)) if (key.startsWith("GIT_") || key.startsWith("CONTEXT_RUNNER_")) delete env[key];
+  return env;
+}
+
+/**
+ * The MCP servers Codex would start in `cwd`, as Codex itself lists them. Those servers run outside Codex's sandbox, so a
+ * read-only run switches every one of them off. When the list cannot be read, the read-only run does not start.
+ */
+export async function codexMcpServers(binary: string, cwd: string, path: string, signal: AbortSignal) {
+  const refused = () => new RunnerError("Codex's MCP servers could not be checked, so this read-only question did not run.");
+  const output = await new Promise<string>((resolve, reject) => {
+    execFile(binary, ["mcp", "list", "--json"], { cwd, env: cliEnv(path), signal, timeout: 20_000, maxBuffer: 1024 * 1024 },
+      (error, stdout) => error ? reject(refused()) : resolve(stdout));
+  });
+  let listed: unknown;
+  try { listed = JSON.parse(output); } catch { throw refused(); }
+  if (!Array.isArray(listed)) throw refused();
+  return listed.map(item => {
+    const name = record(item).name;
+    if (typeof name !== "string" || !name || name.length > 256) throw refused();
+    return name;
+  });
+}
+
 export function launchArgs(
   kind: RunnerKind, cwd: string, sessionId: string | undefined, fullAccess: boolean, stateRoot: string,
   { model, reasoningLevel }: StartOptions = {},
   gitDirs: readonly string[] = [],
   readOnly = false,
+  mcpServers: readonly string[] = [],
 ) {
   if (sessionId && !nativeId(sessionId)) throw new RunnerError("The native session ID is invalid.");
   if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
@@ -116,7 +146,11 @@ export function launchArgs(
   const permissions = 'permissions.context_runner={extends=":workspace",network={enabled=true},filesystem={' + denyRead + '}}';
   // The read-only profile has no writable folder and no network, even on a runner with full access.
   const readOnlyProfile = 'permissions.context_runner_read={extends=":read-only",filesystem={' + denyRead + '}}';
-  const mode = readOnly ? ["-c", 'default_permissions="context_runner_read"', "-c", readOnlyProfile]
+  // One inline table switches each server off. A dotted key cannot name a server whose name holds a dot, and an empty
+  // table changes nothing, because Codex merges an override into the servers it already has.
+  const servers = readOnly && mcpServers.length
+    ? ["-c", "mcp_servers={" + mcpServers.map(name => `${JSON.stringify(name)}={enabled=false}`).join(",") + "}"] : [];
+  const mode = readOnly ? ["-c", 'default_permissions="context_runner_read"', "-c", readOnlyProfile, ...servers]
     : fullAccess ? ["--dangerously-bypass-approvals-and-sandbox"] : [
       "-c", 'default_permissions="context_runner"', "-c", permissions,
     ];
@@ -236,9 +270,11 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
 }
 
 export async function runTurn(options: TurnOptions): Promise<void> {
+  const mcpServers = options.kind === "codex" && options.readOnly
+    ? await codexMcpServers(options.binary, options.cwd, options.path, options.signal) : [];
   const { args, expected } = launchArgs(
     options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot, options.startOptions, options.gitDirs,
-    options.readOnly,
+    options.readOnly, mcpServers,
   );
   options.signal.throwIfAborted();
   let observed = false;
@@ -268,13 +304,8 @@ async function supervise(
   options: TurnOptions, args: string[], file: number, output: ReturnType<typeof outputDecoder>, expected?: string,
 ) {
   await new Promise<void>((resolve, reject) => {
-    const env = { ...process.env, PATH: options.path };
     // Nested-provider and Git routing variables describe the caller, not the approved project.
-    delete (env as NodeJS.ProcessEnv).CLAUDECODE;
-    delete (env as NodeJS.ProcessEnv).CLAUDE_CODE_ENTRYPOINT;
-    for (const key of Object.keys(env)) if (key.startsWith("GIT_") || key.startsWith("CONTEXT_RUNNER_")) {
-      delete (env as NodeJS.ProcessEnv)[key];
-    }
+    const env = cliEnv(options.path);
     const ownGroup = process.platform !== "darwin";
     const child = spawn(options.binary, args, {
       cwd: options.cwd, env, stdio: ["pipe", file, "ignore"], detached: ownGroup,

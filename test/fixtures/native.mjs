@@ -4,6 +4,11 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const args = process.argv.slice(2);
+// `codex mcp list --json`: the servers FIXTURE_MCP_SERVERS names, before anything reads the prompt.
+if (args[0] === "mcp" && args[1] === "list") {
+  console.log(JSON.stringify((process.env.FIXTURE_MCP_SERVERS ?? "").split(",").filter(Boolean).map(name => ({ name, enabled: true }))));
+  process.exit(process.env.FIXTURE_MCP_FAIL ? 1 : 0);
+}
 const claude = basename(process.argv[1]) === "claude";
 const option = name => args[args.indexOf(name) + 1];
 const resume = claude ? args.includes("--resume") : args.includes("resume");

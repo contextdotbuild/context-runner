@@ -292,7 +292,7 @@ test("self-update runs the same update command from exactly the release tag of t
   process.env.PATH = bin + ":" + previous;
   t.after(() => { process.env.PATH = previous; });
   const paths = statePaths(join(root, "state"));
-  assert.equal(await npxInstall("0.3.1", paths, AbortSignal.timeout(4000)), true);
+  assert.equal(await npxInstall("0.3.1", paths, AbortSignal.timeout(4000), join(bin, "node")), true);
   assert.deepEqual((await readFile(join(root, "args"), "utf8")).trim().split("\n"),
     ["--yes", "github:contextdotbuild/context-runner#v0.3.1", "update", "--from-service", "0.3.1"]);
   assert.equal(await readFile(join(root, "home"), "utf8"), paths.root);

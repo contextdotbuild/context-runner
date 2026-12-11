@@ -10,7 +10,16 @@ import { checkSessionDirectory, githubName, nearby, nearbyLimit, project, remote
 import { compareVersions, installRelease, readLauncher, releaseVersion, writeLauncher } from "../dist/release.js";
 import { privateDirectory } from "../dist/secrets.js";
 import { statePaths } from "../dist/state.js";
-import { newestRelease, npxInstall, releaseRepository, SelfUpdate } from "../dist/updater.js";
+import { newestRelease, npxInstall, releaseRepository, releaseTags, SelfUpdate } from "../dist/updater.js";
+
+/** A Git smart-HTTP reference list, as GitHub sends it for `info/refs?service=git-upload-pack`. */
+function advertisement(refs) {
+  const line = text => (text.length + 5).toString(16).padStart(4, "0") + text + "\n";
+  const sha = "a".repeat(40);
+  return line("# service=git-upload-pack") + "0000" +
+    refs.map((ref, index) => line(`${sha} ${ref}${index === 0 ? "\0multi_ack side-band-64k" : ""}`)).join("") + "0000";
+}
+const gitRefs = refs => new Response(advertisement(refs), { headers: { "content-type": "application/x-git-upload-pack-advertisement" } });
 import { exec, mock, temporary } from "./helpers.mjs";
 
 const git = (cwd, ...args) => exec("git", ["-C", cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args]);
@@ -164,10 +173,16 @@ test("versions compare as releases and self-update only ever picks a newer plain
   assert.equal(compareVersions("0.10.0", "0.9.9"), 1);
   assert.equal(compareVersions("0.3.0", "0.3.0-beta.1"), 1);
   assert.equal(compareVersions("0.3.0", "0.3.0"), 0);
-  const tags = names => names.map(name => ({ name, commit: { sha: "0".repeat(40) } }));
-  assert.equal(newestRelease(tags(["v0.1.0", "v0.2.0", "v0.3.0"]), "0.3.0"), undefined);
-  assert.equal(newestRelease(tags(["v0.3.1", "v0.2.0", "v0.4.0-beta.1", "v0.3.2", "latest", "v1.0.0 --registry=x", "v0.9.0#evil"]), "0.3.0"), "0.3.2");
-  assert.throws(() => newestRelease({ message: "rate limited" }, "0.3.0"));
+  assert.equal(newestRelease(["v0.1.0", "v0.2.0", "v0.3.0"], "0.3.0"), undefined);
+  assert.equal(newestRelease(["v0.3.1", "v0.2.0", "v0.4.0-beta.1", "v0.3.2", "latest", "v1.0.0 --registry=x", "v0.9.0#evil"], "0.3.0"), "0.3.2");
+});
+
+test("release tags are read from GitHub's Git reference list, and nothing but plain release tags counts", () => {
+  const tags = releaseTags(advertisement(["HEAD", "refs/heads/main", "refs/heads/v9.9.9", "refs/tags/v0.3.0", "refs/tags/v0.3.0^{}",
+    "refs/tags/v0.3.1", "refs/tags/v0.4.0-beta.1", "refs/tags/v1.0.0 --registry=x", "refs/pull/7/head", "refs/tags/latest"]));
+  assert.deepEqual(tags, ["v0.3.0", "v0.3.1"]);
+  assert.throws(() => releaseTags("<html>rate limited</html>"), /unexpected/);
+  assert.throws(() => releaseTags("0000"), /unexpected/, "a list without the service line is not GitHub's");
 });
 
 async function fakeRelease(paths, name, version, body = 'console.log("ran");') {
@@ -216,7 +231,7 @@ test("self-update reads only the fixed repository, installs exactly the newest t
   const requests = [];
   const fetcher = async url => {
     requests.push(url);
-    return Response.json([{ name: "v0.3.0" }, { name: "v0.2.0" }, { name: "v0.3.1" }]);
+    return gitRefs(["refs/heads/main", "refs/tags/v0.3.0", "refs/tags/v0.2.0", "refs/tags/v0.3.1", "refs/tags/v0.3.1^{}"]);
   };
   const installs = [];
   let behaviour = "fail";
@@ -236,7 +251,7 @@ test("self-update reads only the fixed repository, installs exactly the newest t
   assert.equal(await updater.due(), true);
 
   assert.equal(await updater.check(AbortSignal.timeout(4000)), false);
-  assert.deepEqual(requests, [`https://api.github.com/repos/${releaseRepository}/tags?per_page=100`]);
+  assert.deepEqual(requests, [`https://github.com/${releaseRepository}.git/info/refs?service=git-upload-pack`]);
   assert.equal(releaseRepository, "contextdotbuild/context-runner");
   assert.deepEqual(installs, ["0.3.1"]);
   assert.deepEqual(await readLauncher(paths), { release: "0.3.0-aaaa" });
@@ -260,6 +275,8 @@ test("self-update reads only the fixed repository, installs exactly the newest t
 
   // GitHub refusing or failing counts as a failure and installs nothing.
   const refused = new SelfUpdate(paths, "0.3.0", async () => new Response("{}", { status: 403 }), install, () => now, () => 0.5);
+  const html = new SelfUpdate(paths, "0.3.0", async () => new Response("<html></html>", { headers: { "content-type": "text/html" } }), install, () => now, () => 0.5);
+  assert.equal(await html.check(AbortSignal.timeout(4000)), false);
   const count = installs.length;
   assert.equal(await refused.check(AbortSignal.timeout(4000)), false);
   assert.equal(installs.length, count);
@@ -279,4 +296,15 @@ test("self-update runs the same update command from exactly the release tag of t
   assert.deepEqual((await readFile(join(root, "args"), "utf8")).trim().split("\n"),
     ["--yes", "github:contextdotbuild/context-runner#v0.3.1", "update", "--from-service", "0.3.1"]);
   assert.equal(await readFile(join(root, "home"), "utf8"), paths.root);
+});
+
+test("the real GitHub reference list of the runner's repository gives its release tags", async t => {
+  const response = await fetch(`https://github.com/${releaseRepository}.git/info/refs?service=git-upload-pack`, {
+    headers: { "user-agent": "git/2.0 (context-runner)" }, redirect: "error", signal: AbortSignal.timeout(20_000),
+  }).catch(() => undefined);
+  if (!response) return t.skip("GitHub is not reachable from here.");
+  assert.equal(response.headers.get("content-type"), "application/x-git-upload-pack-advertisement");
+  const tags = releaseTags(await response.text());
+  assert.ok(tags.includes("v0.3.0") && tags.includes("v0.3.1"));
+  assert.ok(tags.every(tag => /^v\d+\.\d+\.\d+$/.test(tag)));
 });

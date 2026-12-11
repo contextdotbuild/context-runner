@@ -7,9 +7,14 @@ import type { Paths } from "./state.js";
 
 /** The only place a runner takes a new release from. Never read from Context, config or the environment. */
 export const releaseRepository = "contextdotbuild/context-runner";
-const tagsUrl = `https://api.github.com/repos/${releaseRepository}/tags?per_page=100`;
+/**
+ * The repository's own list of branches and tags, as `git ls-remote` reads it. GitHub's REST API allows 60 requests an
+ * hour for each address without a sign-in, which an office network, a VPN or a shared CI machine can use up; this does not
+ * count against it.
+ */
+const tagsUrl = `https://github.com/${releaseRepository}.git/info/refs?service=git-upload-pack`;
 const hour = 3_600_000;
-/** One check every six hours stays far below GitHub's 60 unauthenticated requests an hour for each address. */
+/** How often a runner checks for a release. */
 export const checkEvery = 6 * hour;
 const longestBackOff = 72 * hour;
 
@@ -36,12 +41,31 @@ export const npxInstall: Install = async (version, paths, signal) => {
   }
 };
 
-export function newestRelease(tags: unknown, current: string) {
-  if (!Array.isArray(tags)) throw new RunnerError("GitHub returned an unexpected list of runner releases.");
+/** The plain release tags (`vX.Y.Z`) in a Git smart-HTTP reference list. Anything else in it is ignored. */
+export function releaseTags(advertisement: string) {
+  if (advertisement.length > 4 * 1024 * 1024) throw new RunnerError("GitHub returned an oversized list of runner releases.");
+  const tags: string[] = [];
+  let offset = 0;
+  let announced = false;
+  while (offset < advertisement.length) {
+    const size = Number.parseInt(advertisement.slice(offset, offset + 4), 16);
+    if (!/^[0-9a-f]{4}$/.test(advertisement.slice(offset, offset + 4)) || (size !== 0 && size < 4)) {
+      throw new RunnerError("GitHub returned an unexpected list of runner releases.");
+    }
+    const line = size === 0 ? "" : advertisement.slice(offset + 4, offset + size).replace(/\n$/, "");
+    offset += size === 0 ? 4 : size;
+    if (line === "# service=git-upload-pack") announced = true;
+    const ref = /^[0-9a-f]{40} (refs\/tags\/v\d{1,6}\.\d{1,6}\.\d{1,6})(?:\0.*)?$/s.exec(line)?.[1];
+    if (ref) tags.push(ref.slice("refs/tags/".length));
+  }
+  if (!announced) throw new RunnerError("GitHub returned an unexpected list of runner releases.");
+  return tags;
+}
+
+export function newestRelease(tags: string[], current: string) {
   let newest: string | undefined;
   for (const tag of tags) {
-    const name = record(tag).name;
-    const version = typeof name === "string" && /^v(\d{1,6}\.\d{1,6}\.\d{1,6})$/.exec(name)?.[1];
+    const version = /^v(\d{1,6}\.\d{1,6}\.\d{1,6})$/.exec(tag)?.[1];
     if (version && compareVersions(version, newest ?? current) > 0) newest = version;
   }
   return newest;
@@ -93,11 +117,14 @@ export class SelfUpdate {
     const before = await readLauncher(this.paths);
     try {
       const response = await this.fetcher(tagsUrl, {
-        headers: { accept: "application/vnd.github+json", "user-agent": "context-runner" },
+        headers: { "user-agent": "git/2.0 (context-runner)" },
         signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error",
       });
       if (!response.ok) throw new RunnerError(`GitHub did not list runner releases (HTTP ${response.status}).`);
-      const newest = newestRelease(await response.json(), this.version);
+      if (!response.headers.get("content-type")?.startsWith("application/x-git-upload-pack-advertisement")) {
+        throw new RunnerError("GitHub returned an unexpected list of runner releases.");
+      }
+      const newest = newestRelease(releaseTags(await response.text()), this.version);
       if (!newest) {
         await this.schedule(0);
         return false;

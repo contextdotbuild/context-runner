@@ -78,7 +78,17 @@ test("a connected runner installs the newest release tag by itself and keeps its
   if (process.platform === "darwin") await exec("/bin/launchctl", ["kill", "SIGHUP", `gui/${process.getuid()}/${label}`]);
   else await exec("systemctl", ["--user", "kill", "--kill-whom=main", "--signal=HUP", label]);
 
-  const after = await until(async () => { const value = await health(); return value.version === newest && value.checkedAt && value; }, 600_000);
+  const after = await until(async () => { const value = await health(); return value.version === newest && value.checkedAt && value; }, 600_000)
+    .catch(async error => {
+      // Say what the service was doing when the wait ran out: its own log, its update state and its last check-in.
+      const log = process.platform === "darwin" ? await readFile(join(runner, "runner.log"), "utf8").catch(() => "")
+        : (await exec("journalctl", ["--user", "--unit", label, "--lines", "200", "--no-pager"]).catch(() => ({ stdout: "" }))).stdout;
+      t.diagnostic("service log (last lines):\n" + log.split("\n").slice(-60).join("\n").replace(/http:\/\/127\.0\.0\.1:\S+/g, "[stand-in Context]"));
+      t.diagnostic("updates.json: " + await readFile(join(runner, "updates.json"), "utf8").catch(() => "missing"));
+      t.diagnostic("status.json: " + JSON.stringify(await health()));
+      t.diagnostic("launch.mjs release: " + ((await readFile(join(runner, "launch.mjs"), "utf8").catch(() => "")).match(/release = "([^"]+)"/)?.[1] ?? "unknown"));
+      throw error;
+    });
   assert.notEqual(after.pid, before.pid);
   assert.equal(after.connectionId, before.connectionId);
   assert.equal(await grant(), sign, "the stored sign-in is the same");

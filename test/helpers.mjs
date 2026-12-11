@@ -65,7 +65,7 @@ export async function mock(t) {
   const state = {
     syncs: [], reports: [], attempts: [], commands: [], disabled: [], revoked: false,
     clients: new Map(), codes: new Map(), pkce: false, refreshes: 0, terminal: new Map(),
-    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false, rejectRunOptions: null, rejectFullReport: null, rejectIdentity: false,
+    offline: false, legacy: false, sse: false, rotate: false, blockedReports: false, rejectRunOptions: null, rejectFullReport: null, rejectIdentity: false, tooLarge: false,
   };
   const server = createServer(async (req, res) => {
     const origin = "http://127.0.0.1:" + server.address().port;
@@ -163,6 +163,8 @@ export async function mock(t) {
         const report = params.arguments;
         state.attempts.push(report);
         if (state.blockedReports) return json(503, {});
+        // The runner route refuses a request over its 1 MiB cap before reading it.
+        if (state.tooLarge === "always" || (state.tooLarge && "fullReport" in report)) return json(413, {});
         // A Context from before the whole report refuses the unknown field, as its strict schema does.
         if (state.rejectFullReport && "fullReport" in report) {
           return state.rejectFullReport === "rpc"

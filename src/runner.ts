@@ -160,6 +160,9 @@ export class Runner {
       this.pulse.request();
       return preflight.connectionId;
     }
+    // About to restart for an update with nothing running: a command claimed now would wait out its lease. Leave it with
+    // Context for the restarted runner. While a turn runs, claiming continues so a cancel still reaches it.
+    if (this.draining && !this.active.size) return preflight.connectionId;
     const now = performance.now();
     const wallTime = Date.now();
     for (const [id, item] of this.pending) {

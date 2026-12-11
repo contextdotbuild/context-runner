@@ -2,10 +2,11 @@
 // macOS and Linux, never on a person's computer: connect from PROOF_FROM against a stand-in Context, make the update
 // check due, and check that the background service moves to the newest release tag on the same connection.
 //   PROOF_FROM=github:contextdotbuild/context-runner#v0.3.0 node --test test/self-update-proof.mjs
+//   PROOF_FROM=head:0.3.0 node --test test/self-update-proof.mjs   (this checkout's code, labelled as an older version)
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,7 +14,8 @@ import { binaries, exec, mock, until } from "./helpers.mjs";
 
 const from = process.env.PROOF_FROM;
 const repository = "https://github.com/contextdotbuild/context-runner.git";
-const fromVersion = /#v(\d+\.\d+\.\d+)$/.exec(from ?? "")?.[1];
+const fromVersion = /(?:#v|^head:)(\d+\.\d+\.\d+)$/.exec(from ?? "")?.[1];
+const fromHead = from?.startsWith("head:");
 
 /** The newest plain release tag, read from Git rather than the API the runner itself uses. */
 async function newestTag() {
@@ -24,9 +26,18 @@ async function newestTag() {
   return versions.at(-1)?.join(".");
 }
 
+/** This checkout's code as a package that says it is `version`, so a newer release tag exists for it to install. */
+async function labelled(version) {
+  const folder = await mkdtemp(join(tmpdir(), "context-runner-head-"));
+  await cp(new URL("../dist", import.meta.url), join(folder, "dist"), { recursive: true });
+  await writeFile(join(folder, "package.json"), JSON.stringify({ type: "module", version }));
+  return join(folder, "dist", "cli.js");
+}
+
 function npx(spec, args, env, cwd) {
   return new Promise((resolve, reject) => {
-    const child = spawn("npx", ["--yes", spec, ...args], { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spec.endsWith("cli.js") ? spawn(process.execPath, [spec, ...args], { env, cwd, stdio: ["ignore", "pipe", "pipe"] })
+      : spawn("npx", ["--yes", spec, ...args], { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     let opened = false;
     const read = data => {
@@ -46,12 +57,14 @@ function npx(spec, args, env, cwd) {
 
 test("a connected runner installs the newest release tag by itself and keeps its connection", { skip: !fromVersion, timeout: 900_000 }, async t => {
   const newest = await newestTag();
+  const start = fromHead ? await labelled(fromVersion) : from;
   assert.ok(newest && newest !== fromVersion, `This proof needs a release tag newer than v${fromVersion}.`);
   // Disconnect first, while the stand-in Context still answers, then remove the files.
   const root = await realpath(await mkdtemp(join(tmpdir(), "context-runner-self-update-")));
   let env = process.env;
   t.after(async () => {
-    await npx(from, ["disconnect"], env, tmpdir()).catch(error => t.diagnostic(String(error)));
+    // The newest release disconnects: it waits for launchd to finish taking the service down.
+    await npx(`github:contextdotbuild/context-runner#v${newest}`, ["disconnect"], env, tmpdir()).catch(error => t.diagnostic(String(error)));
     await rm(root, { recursive: true, force: true });
   });
   const project = join(root, "Code", "work", "accrue-mobile");
@@ -65,7 +78,7 @@ test("a connected runner installs the newest release tag by itself and keeps its
   const health = async () => JSON.parse(await readFile(join(runner, "status.json"), "utf8").catch(() => "{}"));
   const grant = async () => createHash("sha256").update(await readFile(join(runner, "secrets", "credentials"))).digest("hex");
 
-  const connected = await npx(from, ["connect", "claude", "--name", "Self-update proof", "--url", url], env, project);
+  const connected = await npx(start, ["connect", "claude", "--name", "Self-update proof", "--url", url], env, project);
   assert.match(connected, /background service checked in with Context/);
   const { id } = JSON.parse(await readFile(join(runner, "config.json"), "utf8"));
   const label = process.platform === "darwin" ? `build.context.runner.${id}` : `context-runner-${id}.service`;

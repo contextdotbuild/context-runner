@@ -86,6 +86,8 @@ test("a connected runner installs the newest release tag by itself and keeps its
       t.diagnostic("service log (last lines):\n" + log.split("\n").slice(-60).join("\n").replace(/http:\/\/127\.0\.0\.1:\S+/g, "[stand-in Context]"));
       t.diagnostic("updates.json: " + await readFile(join(runner, "updates.json"), "utf8").catch(() => "missing"));
       t.diagnostic("status.json: " + JSON.stringify(await health()));
+      t.diagnostic("GitHub API allowance for this machine: " + await fetch("https://api.github.com/rate_limit", { headers: { "user-agent": "context-runner-proof" } })
+        .then(response => response.json()).then(body => JSON.stringify(body.resources?.core ?? body)).catch(error => String(error)));
       t.diagnostic("launch.mjs release: " + ((await readFile(join(runner, "launch.mjs"), "utf8").catch(() => "")).match(/release = "([^"]+)"/)?.[1] ?? "unknown"));
       throw error;
     });
@@ -98,6 +100,8 @@ test("a connected runner installs the newest release tag by itself and keeps its
   const updates = JSON.parse(await readFile(join(runner, "updates.json"), "utf8"));
   assert.equal(updates.failures, 0);
   assert.ok(updates.nextCheckAt > Date.now() + 60 * 60_000, "the next check is hours away");
+  t.diagnostic("GitHub API allowance for this machine: " + await fetch("https://api.github.com/rate_limit", { headers: { "user-agent": "context-runner-proof" } })
+    .then(response => response.json()).then(body => JSON.stringify(body.resources?.core ?? body)).catch(error => String(error)));
   t.diagnostic(JSON.stringify({ platform: process.platform, from: fromVersion, to: newest, service: label,
     before: before.pid, after: after.pid, sameConnection: true, sameSignIn: true }));
 });

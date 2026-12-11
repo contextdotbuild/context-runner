@@ -1,5 +1,5 @@
 // The proof that a connected runner installs a newer release by itself, on real launchd and systemd. CI runs it on
-// macOS and Linux, never on a person's computer: connect from PROOF_FROM against a stand-in Context, make the update
+// Linux on our own runner, never on a person's computer: connect from PROOF_FROM against a stand-in Context, make the update
 // check due, and check that the background service moves to the newest release tag on the same connection.
 //   PROOF_FROM=github:contextdotbuild/context-runner#v0.3.0 node --test test/self-update-proof.mjs
 //   PROOF_FROM=head:0.3.0 node --test test/self-update-proof.mjs   (this checkout's code, labelled as an older version)

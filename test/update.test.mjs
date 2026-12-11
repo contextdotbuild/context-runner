@@ -1,5 +1,5 @@
 // Updates a real 0.1.0 and 0.1.1 install, built from their release tags, under a stand-in for systemctl.
-// The proof on real launchd and systemd is test/update-proof.mjs, which CI runs on macOS and Linux.
+// The proof on real launchd and systemd is test/update-proof.mjs, which CI runs on Linux on our own runner.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";

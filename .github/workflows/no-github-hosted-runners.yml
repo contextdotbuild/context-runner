@@ -1,0 +1,39 @@
+name: No GitHub-hosted runners
+
+# Every job of ours runs on our own runners (Timi, 11 Dec 2026). This fails a
+# change that names a GitHub-hosted image or a runner that is not ours.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: bo-ci-context-runner
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Every job runs on our own runners
+        run: |
+          set -euo pipefail
+          status=0
+          for file in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [ -f "$file" ] || continue
+            if grep -nE '\b(ubuntu|macos|windows)-(latest|[0-9])' "$file"; then
+              echo "::error file=$file::names a GitHub-hosted image"
+              status=1
+            fi
+            while IFS= read -r line; do
+              case "$line" in
+                *bo-ci*|*self-hosted*) ;;
+                *) echo "::error file=$file::$line is not one of our runners"; status=1 ;;
+              esac
+            done < <(grep -E '^[[:space:]]*runs-on:' "$file" || true)
+          done
+          exit "$status"

@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
 import { compareVersions, readLauncher, releaseVersion, writeLauncher } from "./release.js";
 import { record, RunnerError } from "./protocol.js";
 import { readPrivate, writeAtomic } from "./secrets.js";
@@ -22,10 +24,13 @@ type State = { nextCheckAt: number; failures: number };
 export type Install = (version: string, paths: Paths, signal: AbortSignal) => Promise<boolean>;
 
 /** Runs the same update a person runs, for exactly one release tag, and leaves the restart to the service. */
-export const npxInstall: Install = async (version, paths, signal) => {
-  const child = spawn("npx", ["--yes", `github:${releaseRepository}#v${version}`, "update", "--from-service", version], {
-    cwd: homedir(), env: { ...process.env, CONTEXT_RUNNER_HOME: paths.root }, stdio: ["ignore", "inherit", "inherit"],
-    detached: true,
+export const npxInstall = async (version: string, paths: Paths, signal: AbortSignal, node = process.execPath) => {
+  // The npx beside the Node.js that runs the service. The PATH saved at connect can name a Node.js that is gone since.
+  const folder = dirname(node);
+  const npx = existsSync(join(folder, "npx")) ? join(folder, "npx") : "npx";
+  const child = spawn(npx, ["--yes", `github:${releaseRepository}#v${version}`, "update", "--from-service", version], {
+    cwd: homedir(), env: { ...process.env, PATH: [folder, process.env.PATH].filter(Boolean).join(delimiter), CONTEXT_RUNNER_HOME: paths.root },
+    stdio: ["ignore", "inherit", "inherit"], detached: true,
   });
   const stop = () => { try { if (child.pid) process.kill(-child.pid, "SIGTERM"); } catch { /* Already gone. */ } };
   const timer = setTimeout(stop, 15 * 60_000);

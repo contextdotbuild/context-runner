@@ -3,6 +3,19 @@ import { bounded, parseSync, record, RunnerError, type Report, type Sync } from 
 
 // Only pre-execution schema refusals are safe to retry without the advertisement.
 class RunnerInputInvalid extends RunnerError {}
+/** Context refused a request over its size limit before reading it. */
+class ReportTooLarge extends RunnerError {}
+
+const tooLargeLine = "The full report was too large to attach.";
+const summaryLimit = 7_500;
+
+/** The summary with one line saying the whole report could not go with it, within Context's summary limit. */
+function noteTooLarge(summary = "") {
+  const ending = (summary ? "\n\n" : "") + tooLargeLine;
+  let kept = summary.slice(0, Math.max(0, summaryLimit - ending.length));
+  if (/[\ud800-\udbff]$/.test(kept)) kept = kept.slice(0, -1);
+  return kept.trimEnd() + ending;
+}
 
 const supportedVersions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const terminalReports = new Set([
@@ -122,6 +135,7 @@ export class McpClient {
       if (response.status === 401 || response.status === 403) {
         throw new AccessWithdrawn("Context no longer authorizes this runner.");
       }
+      if (report && response.status === 413) throw new ReportTooLarge("Context MCP request failed (HTTP 413).", true);
       const definitive = report && [400, 404, 405, 406, 409, 410, 412, 413, 415, 422].includes(response.status);
       throw new RunnerError(`Context MCP request failed (HTTP ${response.status}).`,
         definitive, retryDelay(response.headers.get("retry-after")));
@@ -239,10 +253,15 @@ export class McpClient {
       try {
         receipt = await send(input);
       } catch (error) {
-        // A Context that does not take the whole report yet still receives the cut summary.
-        if (!(error instanceof RunnerInputInvalid)) throw error;
-        this.retryFullReportAt = Date.now() + 30 * 60_000;
-        receipt = await send(summary);
+        if (error instanceof ReportTooLarge) {
+          // Context's request limit is in bytes, which an encoded 200,000-character report can pass. Send the summary alone.
+          receipt = await send({ ...summary, summary: noteTooLarge(summary.summary) });
+        } else {
+          // A Context that does not take the whole report yet still receives the cut summary.
+          if (!(error instanceof RunnerInputInvalid)) throw error;
+          this.retryFullReportAt = Date.now() + 30 * 60_000;
+          receipt = await send(summary);
+        }
       }
     }
     if (receipt.contractVersion !== 1 || !bounded(receipt.taskId) || receipt.taskId !== input.taskId) {

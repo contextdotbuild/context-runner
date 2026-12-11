@@ -7,9 +7,12 @@ on:
 permissions:
   contents: read
 
+# Every job runs on our own runner, never a GitHub-hosted one (Timi, 11 Dec 2026). This repository is
+# public, so a pull request from a fork never runs on it.
 jobs:
   test:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bo-ci-context-runner
     steps:
       - uses: actions/checkout@v6
         with:
@@ -18,7 +21,6 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: npm
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
@@ -30,25 +32,22 @@ jobs:
           npx --yes "git+file://$GITHUB_WORKSPACE" --help
           npx --yes ./contextbuild-runner-*.tgz --help
 
-  # Installs the runner from tag v0.1.0 as a real launchd or systemd service, then runs the update a person pastes.
+  # Installs the runner from tag v0.1.0 as a real systemd service, then runs the update a person pastes. The launchd
+  # proof needs a Mac runner of our own; none is registered yet.
   update-proof:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bo-ci-context-runner
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: npm
       - run: npm ci
-      - name: Start the user's systemd manager
-        if: runner.os == 'Linux'
+      # The runner's account keeps its user systemd manager running (lingering is set when the runner is provisioned).
+      - name: Reach the user's systemd manager
         run: |
-          sudo loginctl enable-linger "$USER"
           for attempt in $(seq 1 30); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
+          test -S "/run/user/$(id -u)/bus"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Update a v0.1.0 service to this commit
         env:
@@ -56,26 +55,22 @@ jobs:
           PROOF_TO: github:contextdotbuild/context-runner#${{ github.head_ref || github.ref_name }}
         run: node --test --test-reporter=spec test/update-proof.mjs
 
-  # Connects this commit's code as a real launchd or systemd service, makes its update check due, and checks that it
+  # Connects this commit's code as a real systemd service, makes its update check due, and checks that it
   # installs the newest release tag by itself.
   self-update-proof:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: bo-ci-context-runner
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-          cache: npm
       - run: npm ci
-      - name: Start the user's systemd manager
-        if: runner.os == 'Linux'
+      # The runner's account keeps its user systemd manager running (lingering is set when the runner is provisioned).
+      - name: Reach the user's systemd manager
         run: |
-          sudo loginctl enable-linger "$USER"
           for attempt in $(seq 1 30); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
+          test -S "/run/user/$(id -u)/bus"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       # This commit's code, labelled 0.3.0, so the newest release tag is newer and the check this commit makes is the one proved.
       - name: A service on this commit installs the newest release by itself

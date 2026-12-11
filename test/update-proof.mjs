@@ -1,4 +1,4 @@
-// The proof for real launchd and systemd. CI runs it on macOS and Linux, never on a person's computer:
+// The proof for real launchd and systemd. CI runs it on Linux on our own runner (the macOS leg needs a Mac runner of ours), never on a person's computer:
 // install the runner from an old release tag, start a task, run the update a person pastes, and check that
 // the background service runs the new version on the same connection without cutting the task off.
 //   PROOF_FROM=github:contextdotbuild/context-runner#v0.1.0 PROOF_TO=github:contextdotbuild/context-runner#<branch> node --test test/update-proof.mjs

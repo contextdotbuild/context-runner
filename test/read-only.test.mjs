@@ -77,12 +77,13 @@ test("the runner reads `readOnly: true` on starts and follow-ups, and says it ta
 
 test("a read-only Claude Code run has only tools that read, and no shell, edits, web or extra folders, even with full access", () => {
   for (const fullAccess of [false, true]) {
-    const { args } = launchArgs("claude_code", "/work tree", undefined, fullAccess, "/runner", {}, ["/repo/.git"], true);
+    const { args } = launchArgs("claude_code", "/work tree", undefined, fullAccess, "/runner", {}, ["/repo/.git"], true, [], "darwin");
     assert.equal(args[args.indexOf("--tools") + 1], "Read,Glob,Grep");
     for (const flag of ["--dangerously-skip-permissions", "--add-dir", "--allowedTools"]) assert.equal(args.includes(flag), false, flag);
     assert.ok(args.includes("--strict-mcp-config"));
     const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
     assert.deepEqual(settings.sandbox.network.allowedDomains, []);
+    assert.equal("enableWeakerNetworkIsolation" in settings.sandbox, false);
     assert.equal(settings.sandbox.filesystem.allowWrite, undefined);
     assert.ok(settings.sandbox.filesystem.denyRead.includes("/runner/secrets"));
     assert.ok(settings.permissions.deny.includes("Read(//runner/secrets/**)"));

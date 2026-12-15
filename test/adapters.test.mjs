@@ -15,20 +15,38 @@ test("Claude launches a reserved UUID and resumes that UUID under fail-closed sa
   assert.equal(resumed.expected, id);
   assert.deepEqual(resumed.args.slice(3, 5), ["--resume", id]);
   assert.ok(!resumed.args.includes("--restricted"));
-  const settings = JSON.parse(resumed.args[resumed.args.indexOf("--settings") + 1]);
-  assert.equal(settings.sandbox.failIfUnavailable, true);
-  assert.equal(settings.sandbox.allowUnsandboxedCommands, false);
-  assert.ok(settings.sandbox.filesystem.denyRead.includes("/runner/secrets"));
-  assert.ok(settings.sandbox.network.allowedDomains.includes("github.com"));
-  assert.deepEqual(settings.permissions.allow, ["Bash(git *)", "Bash(gh *)"]);
   assert.ok(!resumed.args.includes("--dangerously-skip-permissions"));
-  assert.ok(launchArgs("claude_code", "/work tree", id, true, "/runner").args.includes("--dangerously-skip-permissions"));
+  const full = launchArgs("claude_code", "/work tree", id, true, "/runner", {}, [], false, [], "darwin");
+  assert.ok(full.args.includes("--dangerously-skip-permissions"));
+  assert.ok(!full.args.includes("--settings"));
   const withGit = launchArgs("claude_code", "/work tree", undefined, false, "/runner", {}, ["/repo/.git"]);
   assert.equal(withGit.args[withGit.args.indexOf("--add-dir") + 1], "/repo/.git");
   const gitSettings = JSON.parse(withGit.args[withGit.args.indexOf("--settings") + 1]);
   assert.deepEqual(gitSettings.sandbox.filesystem.allowWrite, ["/repo/.git"]);
   assert.ok(!launchArgs("claude_code", "/work tree", undefined, false, "/runner", {}, ["/runner/secrets"]).args.includes("--add-dir"));
 });
+
+for (const platform of ["darwin", "linux"]) {
+  test(`${platform}: sandboxed Claude permits gh and grants certificate service access only on macOS`, () => {
+    const { args } = launchArgs("claude_code", "/work tree", id, false, "/runner", {}, [], false, [], platform);
+    const { sandbox, permissions } = JSON.parse(args[args.indexOf("--settings") + 1]);
+    if (platform === "darwin") assert.equal(sandbox.enableWeakerNetworkIsolation, true);
+    else assert.equal("enableWeakerNetworkIsolation" in sandbox, false);
+    assert.equal(sandbox.enabled, true);
+    assert.equal(sandbox.failIfUnavailable, true);
+    assert.equal(sandbox.autoAllowBashIfSandboxed, true);
+    assert.equal(sandbox.allowUnsandboxedCommands, false);
+    const privatePaths = ["/runner/secrets", "/runner/spool", "/runner/journal.sqlite*"];
+    assert.deepEqual(sandbox.filesystem.denyRead, privatePaths);
+    assert.deepEqual(sandbox.filesystem.denyWrite, privatePaths);
+    assert.deepEqual(sandbox.network.allowedDomains, [
+      "github.com", "*.github.com", "ssh.github.com", "gitlab.com", "*.gitlab.com", "registry.npmjs.org", "*.npmjs.org",
+    ]);
+    assert.deepEqual(permissions.allow, ["Bash(git *)", "Bash(gh *)"]);
+    const allowed = args.indexOf("--allowedTools");
+    assert.deepEqual(args.slice(allowed + 1, allowed + 3), permissions.allow);
+  });
+}
 
 test("Codex starts and resumes in the original directory with workspace-write and no approvals", () => {
   const fresh = launchArgs("codex", "/work tree", undefined, false, "/runner");

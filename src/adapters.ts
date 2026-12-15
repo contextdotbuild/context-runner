@@ -85,6 +85,7 @@ export function launchArgs(
   gitDirs: readonly string[] = [],
   readOnly = false,
   mcpServers: readonly string[] = [],
+  platform = process.platform,
 ) {
   if (sessionId && !nativeId(sessionId)) throw new RunnerError("The native session ID is invalid.");
   if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
@@ -122,6 +123,8 @@ export function launchArgs(
       permissions: { allow: ["Bash(git *)", "Bash(gh *)"] },
       sandbox: {
         enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false,
+        // Go tools such as gh need macOS trustd to verify TLS certificates inside the sandbox.
+        ...(platform === "darwin" ? { enableWeakerNetworkIsolation: true } : {}),
         filesystem: {
           denyRead: privatePaths, denyWrite: privatePaths,
           ...(writable.length ? { allowWrite: [...writable] } : {}),

@@ -24,7 +24,7 @@ export type Claim = {
   title: string;
   spoolId: string;
 };
-type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl" | "question">;
+type Outcome = Pick<Report, "status" | "resumable" | "summary" | "fullReport" | "prUrl" | "question">;
 
 export class Journal {
   private db: DatabaseSync;

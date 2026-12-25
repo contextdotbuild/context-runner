@@ -216,7 +216,10 @@ export class Runner {
         }
         const summary = allowed ? (active ? cancelled : "There was no active coding turn to cancel.") :
           "This runner does not own the requested session in this project.";
-        this.journal.finish(claim, command.externalThreadId, { status: allowed ? "cancelled" : "failed", summary });
+        const blocked = allowed && this.journal.session(command.externalThreadId)?.state === "blocked";
+        this.journal.finish(claim, command.externalThreadId, {
+          status: allowed ? "cancelled" : "failed", summary, ...(blocked ? { resumable: false } : {}),
+        });
         this.pulse.request();
         continue;
       }

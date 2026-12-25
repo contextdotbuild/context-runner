@@ -39,6 +39,7 @@ export type Report = {
   reportId: string;
   externalThreadId?: string;
   status: "running" | "idle" | "waiting_for_input" | "pr_opened" | "failed" | "cancelled";
+  resumable?: boolean;
   summary?: string;
   /** The whole report when the summary was cut. Context may not accept this field yet. */
   fullReport?: string;

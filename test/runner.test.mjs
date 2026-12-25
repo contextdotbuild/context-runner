@@ -294,8 +294,10 @@ test("approved cancel stops the exact running native session and correlates the 
   await runner.tick(signal());
   const receipt = state.reports.find(item => item.outboxId === stop.outboxId);
   assert.equal(receipt.status, "cancelled");
+  assert.equal(receipt.resumable, false);
   assert.equal(receipt.externalThreadId, invocation.id);
   assert.equal(journal.session(invocation.id).state, "blocked");
+  assert.deepEqual(state.syncs.at(-1).openThreads, []);
   assert.ok(!state.reports.some(item => item.outboxId === task.outboxId && item.status === "idle"));
 });
 

@@ -114,7 +114,8 @@ for (const engine of ["claude", "codex"]) {
       // A redelivered lease must never submit the interrupted native turn again.
       state.commands.push(interrupted);
       const recovered = await until(() => summary(interrupted.outboxId));
-      assert.equal(recovered.status, "waiting_for_input");
+      assert.equal(recovered.status, "cancelled");
+      assert.equal(recovered.resumable, false);
       assert.equal(recovered.externalThreadId, hung.externalThreadId);
       assert.match(recovered.summary, /stopped during this turn/);
 

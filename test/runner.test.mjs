@@ -198,7 +198,8 @@ test("recovery replays a completed local result and fails closed on partial exec
   assert.equal(reports.find(item => item.outboxId === complete.outboxId).summary, "Persisted reply");
   assert.equal(journal.session(native).state, "idle");
   const warning = reports.find(item => item.outboxId === ambiguous.outboxId);
-  assert.equal(warning.status, "waiting_for_input");
+  assert.equal(warning.status, "cancelled");
+  assert.equal(warning.resumable, false);
   assert.equal(warning.externalThreadId, unverified);
   assert.equal(journal.session(unverified).state, "blocked");
   assert.equal(journal.begin(ambiguous), undefined);
@@ -299,6 +300,24 @@ test("approved cancel stops the exact running native session and correlates the 
   assert.equal(journal.session(invocation.id).state, "blocked");
   assert.deepEqual(state.syncs.at(-1).openThreads, []);
   assert.ok(!state.reports.some(item => item.outboxId === task.outboxId && item.status === "idle"));
+});
+
+test("shutdown after native session attach reports cancelled with resumable false and blocks the session", async t => {
+  const { journal, target, runner, state, shim } = await fixture(t);
+  const task = command(target.id, { text: "hang" });
+  state.commands.push(task);
+  await runner.tick(signal());
+  const [invocation] = await until(async () => {
+    const tape = await readTape(shim.tape);
+    return journal.reports().length && tape;
+  });
+  await runner.stop("shutdown");
+  await runner.tick(signal());
+  const receipt = state.reports.find(item => item.outboxId === task.outboxId && item.status !== "running");
+  assert.equal(receipt.status, "cancelled");
+  assert.equal(receipt.resumable, false);
+  assert.equal(receipt.externalThreadId, invocation.id);
+  assert.equal(journal.session(invocation.id).state, "blocked");
 });
 
 test("poll wakes immediately on a signal and still respects an explicit server wait", { concurrency: false }, async () => {

@@ -105,8 +105,12 @@ export class Runner {
       const summary = claim.phase === "invoked"
         ? "The runner stopped during this turn. Check the local workspace before starting another task."
         : "The runner stopped before starting this turn. You can start the task again.";
-      this.journal.finish(claim, session, { status: session ? "waiting_for_input" : "failed", summary },
-        session ? "blocked" : undefined);
+      const blocked = Boolean(session);
+      this.journal.finish(claim, session, {
+        status: blocked ? "cancelled" : "failed",
+        ...(blocked ? { resumable: false } : {}),
+        summary,
+      }, blocked ? "blocked" : undefined);
     }
     // The journal holds completed outputs; only interrupted claims needed their spool when restarting.
     for (const entry of await readdir(this.paths.spool)) {
@@ -296,9 +300,12 @@ export class Runner {
         this.journal.finish(claim, session, undefined, turn.session && invoked ? "blocked" : undefined);
       } else {
         const summary = reason === "shutdown" ? "The runner stopped during the turn. Check the local workspace." : message(error);
+        const blocked = Boolean(turn.session && invoked);
         this.journal.finish(claim, session, {
-          status: session && invoked ? "waiting_for_input" : "failed", summary,
-        }, turn.session && invoked ? "blocked" : undefined);
+          status: blocked ? "cancelled" : "failed",
+          ...(blocked ? { resumable: false } : {}),
+          summary,
+        }, blocked ? "blocked" : undefined);
       }
       settled = true;
     } finally {

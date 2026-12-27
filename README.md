@@ -73,5 +73,3 @@ npm test
 ```
 
 Try the GitHub package directly with `npx --yes github:contextdotbuild/context-runner --help`. To exercise service installation and cleanup on Linux, run `node --test test/systemd-proof.mjs` after building. This proof needs a running user systemd manager and the util-linux `script` command. `test/update-proof.mjs` installs an old release tag as a real background service and updates it; CI runs it on macOS and Linux.
-
-This repository was authored end to end by Timi's coding agents. Codex `gpt-6.2-sol` at high reasoning built the first versions, orchestrated by Gemini 4 Neon. Claude Opus 5.5 at high reasoning built release 0.3.0, planned and reviewed by Claude Fable 5.2.

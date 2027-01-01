@@ -302,6 +302,29 @@ test("approved cancel stops the exact running native session and correlates the 
   assert.ok(!state.reports.some(item => item.outboxId === task.outboxId && item.status === "idle"));
 });
 
+for (const [text, summary] of [
+  ["login failure", "Not logged in · Please run /login"],
+  ["sandbox failure", "Error: sandbox required but unavailable: socat not installed"],
+]) {
+  test("startup after session attach reports failed and blocks the session: " + text, async t => {
+    const { journal, target, runner, state, paths, config } = await fixture(t);
+    await saveConfig(paths, { ...config, kind: "claude_code" });
+    const task = command(target.id, { text });
+    state.commands.push(task);
+    await runner.tick(signal());
+    await until(() => journal.reports().length === 2);
+    await runner.tick(signal());
+    const [started, receipt] = state.reports;
+    assert.equal(started.status, "running");
+    assert.equal(receipt.outboxId, task.outboxId);
+    assert.equal(receipt.externalThreadId, started.externalThreadId);
+    assert.equal(receipt.status, "failed");
+    assert.equal(receipt.resumable, false);
+    assert.equal(receipt.summary, summary);
+    assert.equal(journal.session(receipt.externalThreadId).state, "blocked");
+  });
+}
+
 test("shutdown after native session attach reports cancelled with resumable false and blocks the session", async t => {
   const { journal, target, runner, state, shim } = await fixture(t);
   const task = command(target.id, { text: "hang" });

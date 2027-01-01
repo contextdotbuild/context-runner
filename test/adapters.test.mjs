@@ -142,6 +142,37 @@ for (const kind of ["claude_code", "codex"]) {
   });
 }
 
+test("diagnostic fallback skips raw records and credentials, respects the text limit and prefers structured errors", () => {
+  const decode = (kind, output) => {
+    const decoder = outputDecoder(kind, undefined, { session() { assert.fail(); }, result() { assert.fail(); } });
+    decoder.push(output);
+    return decoder.end().failure;
+  };
+  assert.equal(decode("claude_code", '{"type":"init","data":"private metadata"}'), undefined);
+  assert.equal(decode("claude_code", '{"type":"init","data":"partial'), undefined);
+  assert.equal(decode("claude_code", "Error getting access\nPASSWORD=fixture\nhttps://user:pass@example.test"), "Error getting access");
+  assert.equal(decode("claude_code", "word ".repeat(300)), "word ".repeat(239) + "word…");
+  assert.equal(decode("codex", "plain diagnostic\n"), "plain diagnostic");
+  assert.equal(decode("codex", 'warning\n{"type":"error","message":"structured failure"}\n'), "structured failure");
+});
+
+for (const [prompt, message] of [
+  ["login failure", "Not logged in · Please run /login"],
+  ["sandbox failure", "Error: sandbox required but unavailable: socat not installed"],
+  ["no result", "Claude Code exited without a structured result (1)."],
+  ["verbose failure", "Missing dependency"],
+]) {
+  test("startup diagnostic: " + prompt, async t => {
+    const root = await temporary(t);
+    const { path } = await binaries(root);
+    const kind = "claude_code";
+    await assert.rejects(runTurn({
+      kind, binary: await findBinary(kind, path), path, cwd: root, stateRoot: root, spool: join(root, "spool"),
+      prompt, fullAccess: false, signal: AbortSignal.timeout(4000), session() {}, result() { assert.fail(); },
+    }), { message });
+  });
+}
+
 test("the subprocess timeout and explicit abort both stop a hanging turn", async t => {
   const root = await temporary(t);
   const shim = await binaries(root);

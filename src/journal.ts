@@ -73,6 +73,11 @@ export class Journal {
     if (!existing) this.db.prepare("INSERT INTO scope VALUES (?)").run(connectionId);
   }
 
+  /** Exercise the write path even when bind found an existing connection. */
+  checkWritable() {
+    this.transaction(() => this.db.exec("UPDATE scope SET connectionId = connectionId"));
+  }
+
   begin(command: Command): Claim | undefined {
     const thread = command.kind === "start" ? command.title : command.externalThreadId;
     const options = command.kind === "start" ? command.options : undefined;

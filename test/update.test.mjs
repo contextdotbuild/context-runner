@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
+import { healthy, readLauncher } from "../dist/release.js";
+import { statePaths } from "../dist/state.js";
 import { binaries, command, exec, mock, until } from "./helpers.mjs";
 
 const repository = fileURLToPath(new URL("..", import.meta.url));
@@ -216,4 +218,31 @@ test("an update that must repair the service file waits for the running task, th
     const repaired = await readFile(unit, "utf8");
     assert.doesNotMatch(repaired, /Cellar/);
     assert.match(repaired, new RegExp(`ExecStart=${JSON.stringify(process.execPath).replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}`));
+  });
+
+test("a failed service update restarts the checked-in release on the same connection",
+  { skip: process.platform !== "linux", timeout: 120_000 }, async t => {
+    const m = await machine(t);
+    await m.invoke(cli, ["connect", "claude", "--url", m.url], m.mobile);
+    const before = await m.health();
+    const { id } = await m.config();
+    const name = `context-runner-${id}.service`;
+    const paths = statePaths(join(m.home, ".context-runner"));
+    const previous = await readLauncher(paths);
+    const next = await later("9.8.7");
+    await m.invoke(next, ["update", "--from-service", "9.8.7"]);
+    const candidate = await readLauncher(paths);
+    assert.equal(candidate.previous, previous.release);
+    const folder = join(paths.installed, candidate.release);
+    await writeFile(join(folder, "dist", "cli.js"), 'throw new Error("broken release");');
+    await m.wake(name);
+    const after = await until(async () => {
+      const health = await m.health();
+      return health.pid !== before.pid && health.version === before.version && health.checkedAt > before.checkedAt && health;
+    }, 30_000);
+    assert.equal(after.connectionId, before.connectionId);
+    assert.deepEqual(await readLauncher(paths), previous);
+    assert.equal(await healthy(paths, previous.release), true);
+    assert.equal(await healthy(paths, candidate.release), false);
+    assert.equal(JSON.parse(await readFile(join(folder, "rollback.json"), "utf8")).reason, "startup_failed");
   });

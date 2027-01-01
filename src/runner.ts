@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,7 +11,8 @@ import { checkSessionDirectory, workingDirectory, writableGitDirectories, type P
 import { readOnlyCommands, RunnerError, threadLimit, version, type Ability, type Command, type Report, type Synced, type Sync } from "./protocol.js";
 import { privateDirectory, removeFile, writeAtomic } from "./secrets.js";
 import { readConfig, type Health, type Paths } from "./state.js";
-import { failedToStart, markHealthy, ownRelease, packageVersion, pruneReleases, readLauncher, releaseVersion, writeLauncher } from "./release.js";
+import { failedToStart, healthy, markHealthy, ownRelease, packageVersion, pruneReleases, readLauncher, releaseVersion, writeLauncher } from "./release.js";
+import { rollback, verificationDeadline, type RollbackReason } from "./verification.js";
 import { SelfUpdate } from "./updater.js";
 
 type StopReason = "shutdown" | "cancel" | "withdrawn";
@@ -322,7 +324,8 @@ export class Runner {
 /** Self-update, health and restart for a service that runs from an installed release. */
 class Release {
   private checking?: Promise<boolean>;
-  private marked = false;
+  private verified = false;
+  private trial?: { previous: string; deadline: number; timeout: AbortSignal };
 
   private constructor(private paths: Paths, readonly own: string, private updater: SelfUpdate) {}
 
@@ -331,7 +334,12 @@ class Release {
     if (!own) return undefined;
     const release = new Release(paths, own, updater(await packageVersion()));
     const launcher = await readLauncher(paths);
-    if (launcher && launcher.release !== own && await failedToStart(paths, launcher.release)) {
+    release.verified = await healthy(paths, own);
+    if (launcher?.release === own && launcher.previous && !release.verified) {
+      const deadline = verificationDeadline(join(paths.installed, own));
+      release.trial = { previous: launcher.previous, deadline, timeout: AbortSignal.timeout(Math.max(0, deadline - Date.now())) };
+    }
+    if (launcher?.previous === own && await failedToStart(paths, launcher.release)) {
       // The launcher gave way to this release. Keep it, and try the newer one again after a back-off.
       console.warn(`Context Runner ${await releaseVersion(paths, launcher.release) ?? "update"} could not start. This version keeps running.`);
       await release.updater.recordFailedStart();
@@ -341,21 +349,47 @@ class Release {
     return release;
   }
 
-  /** Called after each check-in attempt. True when the service should exit so its manager starts the new release. */
+  signal(shutdown: AbortSignal) {
+    return this.trial ? AbortSignal.any([shutdown, this.trial.timeout]) : shutdown;
+  }
+
+  get expired() {
+    return this.trial && (this.trial.timeout.aborted || Date.now() >= this.trial.deadline);
+  }
+
+  rollback(reason: RollbackReason) {
+    if (!this.trial) return false;
+    rollback(this.paths.root, this.own, this.trial.previous, reason);
+    return true;
+  }
+
+  async checkRuntime(journal: Journal) {
+    if (this.verified) return;
+    journal.checkWritable();
+    const probe = join(this.paths.spool, randomUUID());
+    await writeAtomic(probe, "check");
+    await removeFile(probe);
+  }
+
+  /** Called only after this tick authenticated, local checks passed and status was committed. */
+  async verify(signal: AbortSignal) {
+    if (this.verified || signal.aborted || this.expired) return;
+    await markHealthy(this.paths, this.own);
+    this.verified = true;
+    this.trial = undefined;
+    await pruneReleases(this.paths, [this.own]);
+  }
+
+  /** A pending release can yield to a manual install, but cannot install another update. */
   async next(runner: Runner, autoUpdate: boolean, signal: AbortSignal) {
-    if (!this.marked) {
-      await markHealthy(this.paths, this.own);
-      await pruneReleases(this.paths, [this.own, (await readLauncher(this.paths))?.release]);
-      this.marked = true;
-    }
-    if (!this.checking && !runner.draining && autoUpdate && !runner.running && await this.updater.due()) {
+    if (!this.checking && (await readLauncher(this.paths))?.release !== this.own) runner.draining = true;
+    if (this.verified && !this.checking && !runner.draining && autoUpdate && !runner.running && await this.updater.due()) {
       this.checking = this.updater.check(signal).finally(() => {
         this.checking = undefined;
         runner.pulse.request();
       });
     }
     if (this.checking) return false;
-    if ((await readLauncher(this.paths))?.release !== this.own) runner.draining = true;
     return runner.draining && !runner.running;
   }
 
@@ -380,6 +414,7 @@ export async function run(
   try {
     const config = await readConfig(paths);
     if (!config || config.id !== id || config.disconnecting) return;
+    if (mode === "service") release = await Release.start(paths, updater);
     const raw = await paths.secrets.read();
     if (!raw) throw new RunnerError("Run context-runner connect first.");
     const version = await packageVersion();
@@ -387,13 +422,16 @@ export async function run(
     journal = new Journal(paths.journal);
     runner = new Runner(paths, journal, new McpClient(fetch, loadConnection(raw), value => paths.secrets.write(JSON.stringify(value))), version);
     await runner.recover();
-    if (mode === "service") release = await Release.start(paths, updater);
     process.on("SIGHUP", runner.pulse.request);
     while (!signal.aborted) {
+      if (release?.expired && release.rollback("verification_timeout")) return "restart";
+      const attempt = release?.signal(signal) ?? signal;
       let error: RunnerError | undefined;
+      let checkedIn: string | undefined;
       try {
-        connectionId = await runner.tick(signal);
-        if (!connectionId) break;
+        checkedIn = await runner.tick(attempt);
+        if (!checkedIn || signal.aborted) break;
+        connectionId = checkedIn;
         checkedAt = Date.now();
         retry = 0;
       } catch (failure) {
@@ -402,14 +440,25 @@ export async function run(
         retry = Math.min(4, retry + 1);
         if (error.definitive) await runner.stop("withdrawn");
       }
+      if (release?.expired && release.rollback("verification_timeout")) return "restart";
       if (!error || lastError !== error.message) {
-        await writeAtomic(paths.status, JSON.stringify({ id, mode, version, pid: process.pid, checkedAt, connectionId, error: error?.message }));
+        try {
+          const authenticated = error === undefined && Boolean(checkedIn);
+          if (authenticated) await release?.checkRuntime(journal);
+          await writeAtomic(paths.status, JSON.stringify({ id, mode, version, pid: process.pid, checkedAt, connectionId, error: error?.message }));
+          if (authenticated) await release?.verify(signal);
+        } catch (failure) {
+          if (release?.rollback("runtime_check_failed")) return "restart";
+          throw failure;
+        }
+        if (release?.expired && release.rollback("verification_timeout")) return "restart";
         if (error) console.warn(error.message);
         else if (!logged || lastError) {
           console.log("Context check-in succeeded.");
           logged = true;
         }
       }
+      if (error?.definitive && release?.rollback("check_in_refused")) return "restart";
       lastError = error?.message;
       const current = await readConfig(paths);
       if (release && current && await release.next(runner, current.autoUpdate !== false, signal)) {
@@ -417,8 +466,11 @@ export async function run(
         return "restart";
       }
       const delay = error?.retryAfterMs ?? (error?.definitive ? 60_000 : error ? 2_000 * retry : interval);
-      await runner.pulse.wait(delay, signal, error?.retryAfterMs === undefined && !error?.definitive);
+      await runner.pulse.wait(delay, release?.signal(signal) ?? signal, error?.retryAfterMs === undefined && !error?.definitive);
     }
+  } catch (failure) {
+    if (release?.rollback("startup_failed")) return "restart";
+    throw failure;
   } finally {
     if (runner) {
       process.off("SIGHUP", runner.pulse.request);

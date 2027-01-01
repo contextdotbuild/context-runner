@@ -62,14 +62,21 @@ export async function releaseVersion(paths: Paths, release: string) {
   return packageVersion(join(paths.installed, release, "dist")).catch(() => undefined);
 }
 
-const marker = (paths: Paths, release: string, name: "healthy" | "starts") => join(paths.installed, release, name);
+const marker = (paths: Paths, release: string, name: "healthy" | "starts" | "pending_verification") => join(paths.installed, release, name);
 
 export async function healthy(paths: Paths, release: string) {
   return lstat(marker(paths, release, "healthy")).then(() => true, () => false);
 }
 
 export async function markHealthy(paths: Paths, release: string) {
-  await writeFile(marker(paths, release, "healthy"), "", { mode: 0o600 });
+  const target = marker(paths, release, "healthy");
+  try {
+    await rename(marker(paths, release, "pending_verification"), target);
+  } catch (error) {
+    // Upgrades from older launchers may not have a pending marker.
+    if (!missing(error)) throw error;
+    await writeFile(target, "", { mode: 0o600 });
+  }
 }
 
 /** True when this release stopped too often to keep running and the launcher gave way to the previous one. */
@@ -78,30 +85,35 @@ export async function failedToStart(paths: Paths, release: string) {
   return starts >= failedStarts && !await healthy(paths, release);
 }
 
-function launcherText({ release, previous }: Launcher) {
+async function launcherText({ release, previous }: Launcher) {
   if (!releasePattern.test(release) || (previous && !releasePattern.test(previous))) {
     throw new RunnerError("The runner release name is invalid.");
   }
+  const guard = await readFile(join(code, "verification.js"), "utf8");
   return `#!/usr/bin/env node
-// Written by Context Runner. Starts the installed release. A new release that keeps stopping
-// before its first check-in loop gives way to the release that ran before it.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+// Written by Context Runner. The recovery code must work even if the new release cannot load.
+import { fileURLToPath } from "node:url";
+${guard}
 const release = "${release}";
 ${previous ? `const previous = "${previous}";` : "const previous = undefined;"}
 let use = release;
 const folder = new URL("./installed/" + release + "/", import.meta.url);
 if (previous && !existsSync(new URL("healthy", folder))) {
-  let starts = 0;
-  try { starts = Number(readFileSync(new URL("starts", folder), "utf8")) || 0; } catch {}
-  if (starts >= ${failedStarts}) use = previous;
-  else writeFileSync(new URL("starts", folder), String(starts + 1), { mode: 0o600 });
+  if (process.argv[2] === "_service") {
+    watchCandidate(fileURLToPath(new URL(".", import.meta.url)), release, previous);
+  } else {
+    let starts = 0;
+    try { starts = Number(readFileSync(new URL("starts", folder), "utf8")) || 0; } catch {}
+    if (starts >= ${failedStarts}) use = previous;
+    else writeFileSync(new URL("starts", folder), String(starts + 1), { mode: 0o600 });
+  }
 }
 await import("./installed/" + use + "/dist/cli.js");
 `;
 }
 
 export async function writeLauncher(paths: Paths, launcher: Launcher) {
-  await writeAtomic(paths.launcher, launcherText(launcher));
+  await writeAtomic(paths.launcher, await launcherText(launcher));
   await chmod(paths.launcher, 0o700);
 }
 
@@ -115,6 +127,7 @@ export async function installRelease(paths: Paths) {
   try {
     await cp(code, join(temporary, "dist"), { recursive: true });
     await writeAtomic(join(temporary, "package.json"), JSON.stringify({ type: "module", version }));
+    await writeFile(join(temporary, "pending_verification"), "", { mode: 0o600 });
     await rename(temporary, join(paths.installed, release));
   } catch (error) {
     await rm(temporary, { recursive: true, force: true });
@@ -122,20 +135,28 @@ export async function installRelease(paths: Paths) {
   }
   if (await releaseVersion(paths, release) !== version) throw new RunnerError("The runner copy could not be checked.");
   const current = await readLauncher(paths);
-  // A launcher without a previous release never put its release on trial: it is from 0.1.x or a checked-in connect.
-  let previous: string | undefined;
+  let previous = current?.previous;
   if (current && await releaseVersion(paths, current.release)) {
-    previous = !current.previous || await healthy(paths, current.release) ? current.release : current.previous;
+    // Legacy connections predate both the fallback and the verification markers.
+    const legacy = !previous && !await lstat(marker(paths, current.release, "pending_verification"))
+      .catch(error => { if (!missing(error)) throw error; });
+    if (legacy || await healthy(paths, current.release)) previous = current.release;
   }
   await writeLauncher(paths, { release, ...(previous ? { previous } : {}) });
   return { version, release };
 }
 
-/** Removes installed copies other than the ones named. */
+/** Retire old, verified copies only. The active pair is always protected. */
 export async function pruneReleases(paths: Paths, keep: (string | undefined)[]) {
   const entries = await readdir(paths.installed).catch(error => { if (!missing(error)) throw error; return []; });
+  // Snapshot entries first: a concurrent install may have switched launchers or still be copying its files.
+  const launcher = await readLauncher(paths);
+  if (!launcher) return;
+  const retained = new Set([...keep, launcher.release, launcher.previous]);
   for (const entry of entries) {
     // A copy still being written belongs to an install in progress.
-    if (!keep.includes(entry) && !entry.endsWith(".installing")) await rm(join(paths.installed, entry), { recursive: true, force: true });
+    if (retained.has(entry) || entry.endsWith(".installing")) continue;
+    // An unverified copy can be between rename and activation, or retained for rollback diagnostics.
+    if (await healthy(paths, entry)) await rm(join(paths.installed, entry), { recursive: true, force: true });
   }
 }

@@ -308,3 +308,19 @@ test("the real GitHub reference list of the runner's repository gives its releas
   assert.ok(tags.includes("v0.3.0") && tags.includes("v0.3.1"));
   assert.ok(tags.every(tag => /^v\d+\.\d+\.\d+$/.test(tag)));
 });
+
+test("self-update rejects a matching version that did not retain the running release", async t => {
+  const paths = statePaths(join(await realpath(await temporary(t)), "state"));
+  await privateDirectory(paths.installed, true);
+  await fakeRelease(paths, "current", "0.3.0");
+  await writeLauncher(paths, { release: "current" });
+  const updater = new SelfUpdate(paths, "0.3.0", async () => gitRefs(["refs/tags/v0.3.1"]), async version => {
+    await fakeRelease(paths, "candidate", version);
+    await writeLauncher(paths, { release: "candidate" });
+    return true;
+  });
+  assert.equal(await updater.check(AbortSignal.timeout(4000)), false);
+  assert.deepEqual(await readLauncher(paths), { release: "current" });
+  assert.equal(await releaseVersion(paths, "current"), "0.3.0");
+  assert.equal(JSON.parse(await readFile(paths.updates, "utf8")).failures, 1);
+});

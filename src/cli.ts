@@ -10,7 +10,7 @@ import { busy, lock } from "./journal.js";
 import { authorize, loadConnection, production, revoke, runnerEndpoint, staging } from "./oauth.js";
 import { nearby, nearbyLimit, project, pruneWorktrees, type Project } from "./projects.js";
 import { bounded, RunnerError, targetLimit, type RunnerKind } from "./protocol.js";
-import { compareVersions, installRelease, packageVersion, readLauncher, releaseVersion } from "./release.js";
+import { compareVersions, healthy, installRelease, packageVersion, readLauncher, releaseVersion } from "./release.js";
 import { run } from "./runner.js";
 import { missing, privateDirectory, removeFile } from "./secrets.js";
 import { Service, system } from "./service.js";
@@ -161,9 +161,9 @@ async function connect(paths: Paths, args: string[]) {
     try {
       await saveConfig(paths, config);
       await paths.secrets.write(JSON.stringify(connection));
-      const { version } = await installRelease(paths);
+      const { version, release } = await installRelease(paths);
       await manager.install();
-      if (!await checkedIn(paths, manager, config.id, version, 0)) {
+      if (!await checkedIn(paths, manager, config.id, version, release, 0)) {
         const health = await readHealth(paths);
         throw new RunnerError(health?.error ? `The background runner could not check in. ${health.error}` :
           "The background service did not check in with Context.");
@@ -182,12 +182,12 @@ async function connect(paths: Paths, args: string[]) {
 }
 
 /** Waits for a service process other than `replaced` to check in with this version. */
-async function checkedIn(paths: Paths, manager: Service, id: string, version: string, since: number, replaced?: number) {
+async function checkedIn(paths: Paths, manager: Service, id: string, version: string, release: string, since: number, replaced?: number) {
   const deadline = Date.now() + 45_000;
   while (Date.now() < deadline && !controller.signal.aborted) {
     const health = await readHealth(paths);
     if (health?.id === id && health.mode === "service" && health.version === version && (health.checkedAt ?? 0) >= since &&
-        health.pid !== replaced && !health.error && await manager.running()) return true;
+        health.pid !== replaced && !health.error && health.connectionId && await healthy(paths, release) && await manager.running()) return true;
     await wait(250);
   }
   return false;
@@ -241,7 +241,7 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
     }
     if (name !== undefined) config.name = name;
     const found = await share(paths, config, named);
-    await installRelease(paths);
+    const { release } = await installRelease(paths);
     await saveConfig(paths, config);
     if (fromService !== undefined) {
       console.log(`Installed Context Runner ${version}. The service restarts when no task is running.`);
@@ -268,7 +268,7 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
     if (repair) console.log("The background service now starts Node.js from a path that lasts across Node.js upgrades.");
     if (waiting) {
       console.log(`A coding task is running. The runner moves to version ${version} when it finishes. You can close this terminal.`);
-    } else if (await checkedIn(paths, manager, config.id, version, since, running ? health?.pid : undefined)) {
+    } else if (await checkedIn(paths, manager, config.id, version, release, since, running ? health?.pid : undefined)) {
       console.log(`Context Runner ${version} is running and checked in with Context. You stay connected. You can close this terminal.`);
     } else {
       const latest = await readHealth(paths);

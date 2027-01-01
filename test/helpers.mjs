@@ -140,6 +140,7 @@ export async function mock(t) {
       if (params.name === "coding_runner_sync") {
         const input = params.arguments;
         state.syncs.push(input);
+        if (state.rejectClaims && input.claimLimit > 0) return json(503, {});
         // A Context from before runner versions refuses both fields, as its strict schema does.
         if (state.rejectIdentity && ("runnerVersion" in input || "abilities" in input)) {
           return rpc({ isError: true, structuredContent: { code: "runner_input_invalid" } });

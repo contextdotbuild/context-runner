@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { compareVersions, readLauncher, releaseVersion, writeLauncher } from "./release.js";
+import { compareVersions, healthy, readLauncher, releaseVersion, writeLauncher } from "./release.js";
 import { record, RunnerError } from "./protocol.js";
 import { readPrivate, writeAtomic } from "./secrets.js";
 import type { Paths } from "./state.js";
@@ -120,6 +120,7 @@ export class SelfUpdate {
   async check(signal: AbortSignal) {
     const failures = (await this.state())?.failures ?? 0;
     const before = await readLauncher(this.paths);
+    if (!before || (before.previous && !await healthy(this.paths, before.release))) return false;
     try {
       const response = await this.fetcher(tagsUrl, {
         headers: { "user-agent": "git/2.0 (context-runner)" },
@@ -137,13 +138,14 @@ export class SelfUpdate {
       console.log(`Installing Context Runner ${newest}.`);
       const installed = await this.install(newest, this.paths, signal);
       const after = await readLauncher(this.paths);
-      if (installed && after && await releaseVersion(this.paths, after.release) === newest) {
+      if (installed && after?.previous === before.release && after.release !== before.release &&
+          await releaseVersion(this.paths, after.release) === newest && await releaseVersion(this.paths, before.release)) {
         await this.schedule(0);
         return true;
       }
       // An install that says it worked but left another version behind is undone. A failed one changed nothing,
       // and a person's own update may be running at the same moment.
-      if (installed && before && after?.release !== before.release) await writeLauncher(this.paths, before);
+      if (installed && after?.release !== before.release) await writeLauncher(this.paths, before);
       throw new RunnerError(`Context Runner ${newest} could not be installed. This version keeps running.`);
     } catch (error) {
       if (signal.aborted) throw error;

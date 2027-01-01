@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const args = process.argv.slice(2);
@@ -16,7 +16,9 @@ const id = claude ? option(resume ? "--resume" : "--session-id") :
   resume ? args.at(-2) : randomUUID();
 const input = readFileSync(0, "utf8");
 const tape = join(dirname(process.argv[1]), "invocations.jsonl");
-appendFileSync(tape, JSON.stringify({ id, resume, input, args, cwd: process.cwd() }) + "\n");
+appendFileSync(tape, JSON.stringify({ id, resume, input, args, cwd: process.cwd(),
+  mode: process.env.CONTEXT_EXECUTION_MODE, depth: process.env.CONTEXT_BUILD_DEPTH,
+  tools: JSON.parse(process.env.CONTEXT_VETTED_TOOLS ?? "[]") }) + "\n");
 const output = data => console.log(JSON.stringify(data));
 
 // "sleep <seconds>" finishes normally after a while, like a long coding turn.
@@ -51,6 +53,13 @@ if (input === "login failure") {
   }
 } else {
   output({ type: "thread.started", thread_id: input === "wrong session" ? randomUUID() : id });
+  if (input === "await release") {
+    const until = Date.now() + 30000;
+    while (!existsSync("release")) {
+      if (Date.now() > until) process.exit(1);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
   if (input === "hang") setInterval(() => undefined, 1000);
   else if (input === "failure") {
     output({ type: "turn.failed", error: { message: "Synthetic Codex error" } });

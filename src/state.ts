@@ -1,3 +1,4 @@
+import type { BuildDepth, ExecutionMode } from "./profile.js";
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { bounded, record, RunnerError, type RunnerKind } from "./protocol.js";
@@ -10,6 +11,8 @@ export type Config = {
   name: string;
   path: string;
   fullAccess: boolean;
+  executionMode?: ExecutionMode;
+  buildDepth?: BuildDepth;
   projects: Project[];
   /** Projects the person stopped sharing. Discovery and updates never share them again. */
   removed?: { path: string; repo?: string }[];
@@ -38,6 +41,10 @@ export async function readConfig(paths: Paths): Promise<Config | undefined> {
   if (typeof config.id !== "string" || !/^[0-9a-f]{20}$/.test(config.id) ||
       (config.kind !== "codex" && config.kind !== "claude_code") ||
       !bounded(config.name) || typeof config.path !== "string" || typeof config.fullAccess !== "boolean" ||
+      (config.buildDepth !== undefined && config.buildDepth !== "quick_change" && config.buildDepth !== "verified_build") ||
+      (config.executionMode !== undefined && !(config.fullAccess
+        ? config.executionMode === "local_yolo" || config.executionMode === "sandbox_yolo"
+        : config.executionMode === "local_workspace")) ||
       !Array.isArray(config.projects) || config.projects.some(project => !bounded(project?.id) ||
         !bounded(project?.name) || typeof project?.path !== "string" || typeof project.git !== "boolean") ||
       (config.removed !== undefined && (!Array.isArray(config.removed) ||
@@ -54,7 +61,7 @@ export function saveConfig(paths: Paths, config: Config) {
 
 export type Health = {
   id: string; pid: number; mode: "service" | "foreground"; version?: string;
-  checkedAt?: number; connectionId?: string; error?: string;
+  detachedLanes?: true; checkedAt?: number; connectionId?: string; error?: string;
 };
 
 export async function readHealth(paths: Paths): Promise<Health | undefined> {

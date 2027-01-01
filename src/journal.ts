@@ -1,7 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
+import type { BuildDepth, ExecutionMode } from "./profile.js";
 import { RunnerError, version, type Command, type Report } from "./protocol.js";
+
+export type StopReason = "shutdown" | "cancel" | "withdrawn";
+export type Lane = {
+  buildDepth: BuildDepth; executionMode: ExecutionMode;
+  laneId: string; taskId: string; pid: number; scopeUnit: string | null; workDir: string;
+  status: "running" | "completed" | "failed" | "cancelled"; startedAt: number;
+  lastHeartbeatAt: number; logPath: string; stopReason: StopReason | null; sessionId: string | null;
+};
 
 type Phase = "preparing" | "invoked" | "finished";
 export type Session = {
@@ -33,6 +42,7 @@ export class Journal {
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     this.db = new DatabaseSync(path);
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS claims (
@@ -40,6 +50,12 @@ export class Journal {
         operation TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, phase TEXT NOT NULL,
         cwd TEXT, sessionId TEXT, title TEXT NOT NULL, spoolId TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS lanes (
+        laneId TEXT PRIMARY KEY, taskId TEXT NOT NULL, pid INTEGER NOT NULL, scopeUnit TEXT, workDir TEXT NOT NULL,
+        status TEXT NOT NULL, startedAt INTEGER NOT NULL, lastHeartbeatAt INTEGER NOT NULL, logPath TEXT NOT NULL,
+        stopReason TEXT, buildDepth TEXT NOT NULL, executionMode TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS claim_lane ON claims(spoolId);
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY, targetId TEXT NOT NULL, cwd TEXT NOT NULL,
         title TEXT NOT NULL, updatedAt INTEGER NOT NULL, state TEXT NOT NULL
@@ -85,6 +101,7 @@ export class Journal {
       command.kind, command.taskId, command.targetId, command.text, command.workUrl, command.authorName, thread,
       ...(options?.model || options?.reasoningLevel || options?.baseBranch
         ? [options.model, options.reasoningLevel, options.baseBranch] : []),
+      ...(options?.buildDepth ? [options.buildDepth] : []),
       ...(command.optionRefusal ? [command.optionRefusal] : []),
       ...(command.readOnly ? ["read-only"] : []),
     ])).digest("hex");
@@ -111,6 +128,36 @@ export class Journal {
   invoke(claim: Claim, cwd: string, existing?: string) {
     // Commit the execution boundary before spawning. Never replay a turn after this write.
     this.db.prepare("UPDATE claims SET phase = 'invoked', cwd = ?, sessionId = ? WHERE outboxId = ?").run(cwd, existing ?? null, claim.outboxId);
+  }
+
+  // A late or duplicate launcher must never start an already recovered claim.
+  register(claim: Claim, logPath: string, depth: BuildDepth, mode: ExecutionMode, scopeUnit?: string) {
+    const now = Date.now();
+    return this.db.prepare(`
+      INSERT OR IGNORE INTO lanes
+      SELECT spoolId, taskId, ?, ?, cwd, 'running', ?, ?, ?, NULL, ?, ? FROM claims
+      WHERE spoolId = ? AND phase = 'invoked'
+    `).run(process.pid, scopeUnit ?? null, now, now, logPath, depth, mode, claim.spoolId).changes === 1;
+  }
+
+  lane(id: string) {
+    return this.db.prepare(`SELECT lanes.*, claims.sessionId FROM lanes JOIN claims ON spoolId = laneId
+      WHERE laneId = ?`).get(id) as Lane | undefined;
+  }
+
+  sessionDepth(sessionId: string) {
+    const lane = this.db.prepare(`SELECT buildDepth FROM lanes JOIN claims ON spoolId = laneId
+      WHERE sessionId = ? ORDER BY startedAt DESC LIMIT 1`).get(sessionId);
+    return lane?.buildDepth as BuildDepth | undefined;
+  }
+
+  heartbeat(id: string) {
+    this.db.prepare("UPDATE lanes SET lastHeartbeatAt = ? WHERE laneId = ? AND status = 'running'").run(Date.now(), id);
+  }
+
+  requestStop(id: string, reason: StopReason) {
+    this.db.prepare("UPDATE lanes SET stopReason = ? WHERE laneId = ? AND status = 'running' AND stopReason IS NULL")
+      .run(reason, id);
   }
 
   session(id: string) {
@@ -141,6 +188,10 @@ export class Journal {
       const updated = this.db.prepare("UPDATE claims SET phase = 'finished' WHERE outboxId = ? AND phase != 'finished'")
         .run(claim.outboxId);
       if (!updated.changes) return;
+      const status = !outcome || outcome.status === "cancelled" ? "cancelled" :
+        outcome.status === "failed" ? "failed" : "completed";
+      this.db.prepare("UPDATE lanes SET status = ?, lastHeartbeatAt = ? WHERE laneId = ?")
+        .run(status, Date.now(), claim.spoolId);
       if (sessionId && state) {
         this.db.prepare("UPDATE sessions SET state = ?, updatedAt = ? WHERE id = ?")
           .run(state, Date.now(), sessionId);

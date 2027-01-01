@@ -3,8 +3,10 @@ import { networkInterfaces } from "node:os";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { recoverOutput, runTurn, findBinary } from "./adapters.js";
-import { Journal, lock, type Claim, type Session } from "./journal.js";
+import { setTimeout as wait } from "node:timers/promises";
+import { launchLane, workerPresent } from "./lane.js";
+import { recoverOutput, findBinary } from "./adapters.js";
+import { Journal, lock, type Claim, type Session, type StopReason } from "./journal.js";
 import { AccessWithdrawn, McpClient, TargetWithdrawn } from "./mcp.js";
 import { loadConnection } from "./oauth.js";
 import { checkSessionDirectory, workingDirectory, writableGitDirectories, type Project } from "./projects.js";
@@ -15,8 +17,7 @@ import { failedToStart, healthy, markHealthy, ownRelease, packageVersion, pruneR
 import { rollback, verificationDeadline, type RollbackReason } from "./verification.js";
 import { SelfUpdate } from "./updater.js";
 
-type StopReason = "shutdown" | "cancel" | "withdrawn";
-type Active = { controller: AbortController; promise: Promise<void>; target: string; session?: string };
+type Active = { claim: Claim; controller: AbortController; promise: Promise<void>; target: string; session?: string };
 type Transport = {
   sync(input: Sync, signal: AbortSignal): Promise<Synced>;
   report(report: Report, signal: AbortSignal): Promise<void>;
@@ -75,7 +76,7 @@ export class Runner {
   private active = new Set<Active>();
   private pending = new Map<string, { command: Command; until: number; expiresAt: number }>();
   readonly pulse = new PollWake();
-  /** Set when a new release is waiting: running turns finish, and no new turn starts before the restart. */
+  /** An upgrade transfers live workers to the next supervisor. */
   draining = false;
 
   get running() { return this.active.size; }
@@ -88,42 +89,58 @@ export class Runner {
     const config = await readConfig(this.paths);
     if (!config) return;
     for (const claim of this.journal.unfinished()) {
-      let session = claim.sessionId ?? undefined;
+      // Registration and interrupted-output recovery are mutually exclusive,
+      // even if the old supervisor died just as its worker was starting.
+      const release = lock(this.spool(claim) + ".lock");
       try {
-        if (claim.cwd && claim.phase === "invoked") {
-          const cwd = claim.cwd;
-          await recoverOutput(config.kind, this.spool(claim), {
-            session: id => {
-              if (session && id !== session) throw new RunnerError("The saved native session ID changed.");
-              if (!session) this.journal.attach(claim, id, cwd, claim.title, false);
-              session = id;
-            },
-            result: outcome => this.journal.finish(claim, session, outcome, session ? "idle" : undefined),
-          });
+        const lane = this.journal.lane(claim.spoolId);
+        if (release) {
+          if (!lane || lane.status === "running") await this.recoverInterrupted(claim, config.kind);
+        } else {
+          const turn = this.track(claim, lane?.sessionId ?? claim.sessionId ?? undefined);
+          this.watch(turn, this.observe(turn, config.kind));
         }
-      } catch {
-        // An absent or partial transcript cannot authorize replaying the prompt.
-      }
-      const summary = claim.phase === "invoked"
-        ? "The runner stopped during this turn. Check the local workspace before starting another task."
-        : "The runner stopped before starting this turn. You can start the task again.";
-      const blocked = Boolean(session);
-      this.journal.finish(claim, session, {
-        status: blocked ? "cancelled" : "failed",
-        ...(blocked ? { resumable: false } : {}),
-        summary,
-      }, blocked ? "blocked" : undefined);
+      } finally { release?.(); }
     }
-    // The journal holds completed outputs; only interrupted claims needed their spool when restarting.
+    const live = new Set([...this.active].map(turn => turn.claim.spoolId));
     for (const entry of await readdir(this.paths.spool)) {
-      if (/^[a-f0-9-]{36}$/.test(entry)) await removeFile(join(this.paths.spool, entry));
+      if (/^[a-f0-9-]{36}(?:\.lock)?$/.test(entry) && !live.has(entry.split(".")[0])) {
+        await removeFile(join(this.paths.spool, entry));
+      }
     }
+  }
+
+  private async recoverInterrupted(claim: Claim, kind: Sync["runnerKind"]) {
+    let session = claim.sessionId ?? undefined;
+    try {
+      if (claim.cwd && claim.phase === "invoked") {
+        const cwd = claim.cwd;
+        await recoverOutput(kind, this.spool(claim), {
+          session: id => {
+            if (session && id !== session) throw new RunnerError("The saved native session ID changed.");
+            if (!session) this.journal.attach(claim, id, cwd, claim.title, false);
+            session = id;
+          },
+          result: outcome => this.journal.finish(claim, session, outcome, session ? "idle" : undefined),
+        });
+      }
+    } catch {
+      // An absent or partial transcript cannot authorize replaying the prompt.
+    }
+    const summary = claim.phase === "invoked"
+      ? "The runner stopped during this turn. Check the local workspace before starting another task."
+      : "The runner stopped before starting this turn. You can start the task again.";
+    const blocked = Boolean(session);
+    this.journal.finish(claim, session, {
+      status: blocked ? "cancelled" : "failed",
+      ...(blocked ? { resumable: false } : {}),
+      summary,
+    }, blocked ? "blocked" : undefined);
   }
 
   async tick(signal: AbortSignal) {
     const config = await readConfig(this.paths);
     if (!config || config.disconnecting) return;
-    process.env.PATH = config.path;
     const approved = new Map(config.projects.map(project => [project.id, project]));
     const workspaces = config.projects.map(({ id, name, description }) => ({ id, name, ...(description ? { description } : {}) }));
     const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces,
@@ -151,7 +168,7 @@ export class Runner {
           if (!(error instanceof RunnerError) || !error.definitive || error instanceof AccessWithdrawn) throw error;
           if (error instanceof TargetWithdrawn && report.status === "running") {
             for (const turn of this.active) {
-              if (turn.session === report.externalThreadId) turn.controller.abort("withdrawn");
+              if (turn.claim.outboxId === report.outboxId || turn.session === report.externalThreadId) turn.controller.abort("withdrawn");
             }
           }
           console.warn("Context declined a coding update. The runner cleared that update.");
@@ -166,9 +183,7 @@ export class Runner {
       this.pulse.request();
       return preflight.connectionId;
     }
-    // About to restart for an update with nothing running: a command claimed now would wait out its lease. Leave it with
-    // Context for the restarted runner. While a turn runs, claiming continues so a cancel still reaches it.
-    if (this.draining && !this.active.size) return preflight.connectionId;
+    if (this.draining) return preflight.connectionId;
     const now = performance.now();
     const wallTime = Date.now();
     for (const [id, item] of this.pending) {
@@ -198,6 +213,11 @@ export class Runner {
         continue;
       }
       const session = command.kind === "start" ? undefined : this.journal.session(command.externalThreadId);
+      // A worker can attach between polls, including while sync is in flight.
+      for (const turn of this.active) {
+        const lane = this.refreshSession(turn);
+        if (lane && lane.status !== "running") await turn.promise;
+      }
       const active = command.kind === "start" ? undefined : [...this.active].find(turn => turn.session === command.externalThreadId);
       if (command.optionRefusal) {
         this.pending.delete(command.outboxId);
@@ -244,12 +264,57 @@ export class Runner {
     command: Command, claim: Claim, target: Project, session: Session | undefined,
     fullAccess: boolean, path: string, kind: Sync["runnerKind"],
   ) {
-    const controller = new AbortController();
-    const turn: Active = { controller, target: target.id, session: session?.id, promise: Promise.resolve() };
+    const turn = this.track(claim, session?.id);
+    this.watch(turn, this.execute(command, claim, target, session, turn, fullAccess, path, kind));
+  }
+
+  private track(claim: Claim, session?: string) {
+    const turn: Active = { claim, controller: new AbortController(), target: claim.targetId, session, promise: Promise.resolve() };
     this.active.add(turn);
-    turn.promise = this.execute(command, claim, target, session, turn, fullAccess, path, kind)
+    return turn;
+  }
+
+  private watch(turn: Active, job: Promise<void>) {
+    turn.promise = job
       .catch(() => { console.error("Could not record a coding turn. Restart the runner to recover the journal."); })
       .finally(() => { this.active.delete(turn); this.pulse.request(); });
+  }
+
+  private refreshSession(turn: Active) {
+    const lane = this.journal.lane(turn.claim.spoolId);
+    if (lane?.sessionId && !turn.session) {
+      turn.session = lane.sessionId;
+      this.pulse.request();
+    }
+    return lane;
+  }
+
+  private async observe(turn: Active, kind: Sync["runnerKind"]) {
+    const { claim, controller: { signal } } = turn;
+    const spool = this.spool(claim);
+    let stopping = false;
+    let attached = false;
+    for (;;) {
+      const lane = this.refreshSession(turn);
+      if (lane && lane.status !== "running") break;
+      if (signal.reason === "upgrade_drain") return;
+      if (lane && signal.aborted && !stopping) {
+        this.journal.requestStop(claim.spoolId, signal.reason);
+        stopping = true;
+      }
+      // Check the OS lock at attach and when a heartbeat goes missing.
+      if (!lane || !attached || Date.now() - lane.lastHeartbeatAt > 3000) {
+        if (!workerPresent(spool)) {
+          const interrupted = this.journal.unfinished().find(item => item.spoolId === claim.spoolId);
+          if (interrupted) await this.recoverInterrupted(interrupted, kind);
+          break;
+        }
+      }
+      attached = true;
+      await wait(75);
+    }
+    await removeFile(spool);
+    await removeFile(spool + ".lock");
   }
 
   private async execute(
@@ -257,8 +322,13 @@ export class Runner {
     fullAccess: boolean, path: string, kind: Sync["runnerKind"],
   ) {
     let invoked = false;
-    let settled = false;
-    const signal = turn.controller.signal;
+    // A drain must let a claim already in preparation reach durable ownership.
+    const preparation = new AbortController();
+    const abort = () => {
+      if (turn.controller.signal.reason !== "upgrade_drain") preparation.abort(turn.controller.signal.reason);
+    };
+    turn.controller.signal.addEventListener("abort", abort, { once: true });
+    const signal = preparation.signal;
     const sessionId = () => command.kind === "start" ? turn.session : command.externalThreadId;
     try {
       const binary = await findBinary(kind, path);
@@ -276,25 +346,20 @@ export class Runner {
       signal.throwIfAborted();
       const config = await readConfig(this.paths);
       if (!config || config.disconnecting || !config.projects.some(project => project.id === target.id)) {
-        turn.controller.abort("withdrawn");
+        preparation.abort("withdrawn");
       }
       signal.throwIfAborted();
       this.journal.invoke(claim, cwd, prior?.id);
       invoked = true;
       const gitDirs = command.readOnly ? [] : await writableGitDirectories(cwd, this.paths.root);
-      await runTurn({
-        kind, cwd, binary, path, fullAccess, readOnly: command.readOnly, signal, prompt: command.text, sessionId: prior?.id,
+      signal.throwIfAborted();
+      await launchLane({ claim, title: prior?.title ?? claim.title, options: {
+        kind, cwd, binary, path, fullAccess, readOnly: command.readOnly, prompt: command.text, sessionId: prior?.id,
         stateRoot: this.paths.root, spool: this.spool(claim), startOptions, gitDirs,
-        session: id => {
-          this.journal.attach(claim, id, cwd, prior?.title ?? claim.title, true);
-          turn.session = id;
-          this.pulse.request();
-        },
-        result: outcome => {
-          this.journal.finish(claim, sessionId(), outcome, turn.session ? "idle" : undefined);
-          settled = true;
-        },
-      });
+        executionMode: config?.executionMode ?? (fullAccess ? "local_yolo" : "local_workspace"),
+        buildDepth: (prior ? this.journal.sessionDepth(prior.id) : startOptions?.buildDepth) ??
+          config?.buildDepth ?? "quick_change",
+      } }, this.journal);
     } catch (error) {
       const reason = signal.aborted ? signal.reason as StopReason : undefined;
       const session = sessionId();
@@ -309,13 +374,15 @@ export class Runner {
           summary,
         }, blocked ? "blocked" : undefined);
       }
-      settled = true;
+      return;
     } finally {
-      if (settled) await removeFile(this.spool(claim));
+      turn.controller.signal.removeEventListener("abort", abort);
     }
+    await this.observe(turn, kind);
   }
 
-  async stop(reason: StopReason) {
+  async stop(reason: StopReason | "upgrade_drain") {
+    if (reason === "upgrade_drain") this.draining = true;
     for (const turn of this.active) turn.controller.abort(reason);
     await Promise.all([...this.active].map(turn => turn.promise));
   }
@@ -380,9 +447,13 @@ class Release {
     await pruneReleases(this.paths, [this.own]);
   }
 
+  async replaced() {
+    return !this.checking && (await readLauncher(this.paths))?.release !== this.own;
+  }
+
   /** A pending release can yield to a manual install, but cannot install another update. */
   async next(runner: Runner, autoUpdate: boolean, signal: AbortSignal) {
-    if (!this.checking && (await readLauncher(this.paths))?.release !== this.own) runner.draining = true;
+    if (await this.replaced()) runner.draining = true;
     if (this.verified && !this.checking && !runner.draining && autoUpdate && !runner.running && await this.updater.due()) {
       this.checking = this.updater.check(signal).finally(() => {
         this.checking = undefined;
@@ -390,7 +461,7 @@ class Release {
       });
     }
     if (this.checking) return false;
-    return runner.draining && !runner.running;
+    return runner.draining;
   }
 
   async stop() { await this.checking?.catch(() => undefined); }
@@ -400,6 +471,7 @@ class Release {
 export async function run(
   paths: Paths, mode: Health["mode"], id: string, signal: AbortSignal,
   updater = (version: string) => new SelfUpdate(paths, version),
+  managed?: (paths: Paths, version: string, signal: AbortSignal) => Promise<() => void>,
 ): Promise<"restart" | undefined> {
   const unlock = lock(paths.serviceLock);
   if (!unlock) throw new RunnerError("The background runner is already running. Stop its service before using foreground mode.");
@@ -411,9 +483,13 @@ export async function run(
   let retry = 0;
   let lastError: string | undefined;
   let logged = false;
+  let closeControl: (() => void) | undefined;
+  let restarting = false;
+  const restart = () => { restarting = true; return "restart" as const; };
   try {
     const config = await readConfig(paths);
     if (!config || config.id !== id || config.disconnecting) return;
+    process.env.PATH = config.path;
     if (mode === "service") release = await Release.start(paths, updater);
     const raw = await paths.secrets.read();
     if (!raw) throw new RunnerError("Run context-runner connect first.");
@@ -423,8 +499,10 @@ export async function run(
     runner = new Runner(paths, journal, new McpClient(fetch, loadConnection(raw), value => paths.secrets.write(JSON.stringify(value))), version);
     await runner.recover();
     process.on("SIGHUP", runner.pulse.request);
+    closeControl = await managed?.(paths, version, signal);
     while (!signal.aborted) {
-      if (release?.expired && release.rollback("verification_timeout")) return "restart";
+      if (release?.expired && release.rollback("verification_timeout")) return restart();
+      if (release && await release.replaced()) runner.draining = true;
       const attempt = release?.signal(signal) ?? signal;
       let error: RunnerError | undefined;
       let checkedIn: string | undefined;
@@ -440,41 +518,42 @@ export async function run(
         retry = Math.min(4, retry + 1);
         if (error.definitive) await runner.stop("withdrawn");
       }
-      if (release?.expired && release.rollback("verification_timeout")) return "restart";
+      if (release?.expired && release.rollback("verification_timeout")) return restart();
       if (!error || lastError !== error.message) {
         try {
-          const authenticated = error === undefined && Boolean(checkedIn);
+          const authenticated = !runner.draining && error === undefined && Boolean(checkedIn);
           if (authenticated) await release?.checkRuntime(journal);
-          await writeAtomic(paths.status, JSON.stringify({ id, mode, version, pid: process.pid, checkedAt, connectionId, error: error?.message }));
+          await writeAtomic(paths.status, JSON.stringify({ id, mode, version, detachedLanes: true, pid: process.pid, checkedAt, connectionId, error: error?.message }));
           if (authenticated) await release?.verify(signal);
         } catch (failure) {
-          if (release?.rollback("runtime_check_failed")) return "restart";
+          if (release?.rollback("runtime_check_failed")) return restart();
           throw failure;
         }
-        if (release?.expired && release.rollback("verification_timeout")) return "restart";
+        if (release?.expired && release.rollback("verification_timeout")) return restart();
         if (error) console.warn(error.message);
         else if (!logged || lastError) {
           console.log("Context check-in succeeded.");
           logged = true;
         }
       }
-      if (error?.definitive && release?.rollback("check_in_refused")) return "restart";
+      if (error?.definitive && release?.rollback("check_in_refused")) return restart();
       lastError = error?.message;
       const current = await readConfig(paths);
       if (release && current && await release.next(runner, current.autoUpdate !== false, signal)) {
         console.log("Restarting to run the newly installed Context Runner.");
-        return "restart";
+        return restart();
       }
       const delay = error?.retryAfterMs ?? (error?.definitive ? 60_000 : error ? 2_000 * retry : interval);
       await runner.pulse.wait(delay, release?.signal(signal) ?? signal, error?.retryAfterMs === undefined && !error?.definitive);
     }
   } catch (failure) {
-    if (release?.rollback("startup_failed")) return "restart";
+    if (release?.rollback("startup_failed")) return restart();
     throw failure;
   } finally {
+    closeControl?.();
     if (runner) {
       process.off("SIGHUP", runner.pulse.request);
-      await runner.stop("shutdown");
+      await runner.stop(restarting || signal.reason === "upgrade_drain" ? "upgrade_drain" : "shutdown");
     }
     await release?.stop();
     journal?.close();

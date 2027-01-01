@@ -1,5 +1,7 @@
 # Context Runner
 
+`@contextbuild/factory` provides the execution core. Existing installations keep the `context-runner` command, state directory and connection.
+
 Connect Claude Code or Codex to [Context](https://context.build) from a Mac or a Linux machine. Once the runner checks in, you can close the terminal and start or follow up on coding tasks from Context. The runner starts the coding CLI for approved turns.
 
 ## Connect
@@ -15,9 +17,24 @@ The runner shares the project you run it from. It also shares the other Git repo
 
 The runner connects to `https://app.context.build/mcp/runner` by default. Use `--name <label>` to set the connection name and repeat `--project <dir>` to share several projects. Use `--staging` or `--url <mcp-runner-url>` to choose another endpoint explicitly.
 
-The runner defaults to workspace-write access. Claude Code runs in a sandbox that can edit the project, create a branch and push to GitHub, and cannot read the runner's saved connection. Codex uses workspace-write access with network so it can push. Pass `--full-access` during setup to grant the coding CLI unrestricted access. New Git tasks use a separate worktree. Follow-ups reuse the worktree and coding session.
+On a personal computer the runner defaults to workspace-write access. Claude Code runs in a sandbox that can edit the project, create a branch and push to GitHub, and cannot read the runner's saved connection. Codex uses workspace-write access with network so it can push. Pass `--full-access` or `--yolo` during setup to grant the coding CLI unrestricted access. New Git tasks use a separate worktree. Follow-ups reuse the worktree and coding session.
 
 When Context marks a request read-only, the runner first fetches the project's latest code from its remote, then runs the coding CLI so it can only read: Claude Code gets only its file reading tools, and Codex runs in its read-only sandbox with your MCP servers switched off for that run. Nothing is written and nothing goes over the network, even on a runner with full access. When it checks in, the runner tells Context its version and whether its sessions run in a sandbox.
+
+## Execution profiles
+
+The host sets `CONTEXT_RUNNER_PROVISIONED=sandbox` or `cloud_computer` **only when connecting a new isolated computer**. Both select `sandbox_yolo`. The host must already enforce isolation, network policy and credential boundaries. The worker skips interactive CLI permission prompts. Local installations use `local_workspace` unless explicitly connected with full access (`local_yolo`). A task cannot grant itself access. Read-only requests still take precedence.
+
+Set the default with `connect --build-depth quick_change` or `--build-depth verified_build`. A start can supply `options.buildDepth`, and follow-ups inherit that selection.
+
+| Depth | Required evidence |
+| --- | --- |
+| Quick Change (default) | Build, typecheck and one render check |
+| Verified Build | `EXPECTATIONS.md`, build, tests and one verification round with two different executing families. At most one repair wave. |
+
+The core passes `CONTEXT_BUILD_DEPTH`, `CONTEXT_BUILD_POLICY` and `CONTEXT_EXECUTION_MODE` to the CLI. A build orchestrator can import `verifyBuild` and pass the checks and execution receipts it collected. Use the actual family and model returned by each execution. Missing receipts or aliases from the same family fail verification. A completed coding turn alone does not certify a build.
+
+`context-runner toolkit` lists available operator tools on the approved PATH. Only fixed version commands run, with a minimal environment. The JSON contains tool names and numeric versions, or `null` for an unrecognized banner. Workers receive the same inventory in `CONTEXT_VETTED_TOOLS`. Read-only workers receive an empty list. Tool discovery grants no credentials.
 
 ## Updates
 
@@ -29,7 +46,7 @@ To update now, run:
 npx --yes github:contextdotbuild/context-runner update
 ```
 
-You stay signed in and connected. If a task is running, the runner finishes it first. Running `connect` again on a connected computer does the same, and also shares the project you run it from.
+You stay signed in and connected. Current releases hand running tasks to the replacement service. Older releases and service-file repairs can wait for the task to finish. Running `connect` again on a connected computer does the same, and also shares the project you run it from.
 
 To turn automatic updates off or back on:
 
@@ -43,6 +60,19 @@ npx --yes github:contextdotbuild/context-runner auto-update on
 On macOS the runner uses a LaunchAgent in your signed-in session. On Linux it uses a `systemd --user` service. If the runner reports that lingering is off, run `loginctl enable-linger` to keep it running after logout and start it at boot.
 
 The runner supports one connection per state directory. To run both coding CLIs on one machine, set a different absolute `CONTEXT_RUNNER_HOME` for each connection and its management commands. The default is `~/.context-runner`.
+
+## Release supervision
+
+Each turn runs in its own Linux user scope when available, or a detached process group. The worker owns the private transcript and writes heartbeats, session state and results to the SQLite journal. A replacement reads that journal and resumes delivery without submitting the prompt again. A completed turn no longer needs its transcript.
+
+For an independent supervisor, run these commands as the runner account with the same `CONTEXT_RUNNER_HOME`. The host owns release selection, approval, deadlines and rollback.
+
+1. Send `SIGUSR2` to the old supervisor and wait for exit. This requests `upgrade_drain`. Ordinary `SIGTERM` and `SIGINT` stop workers too.
+2. Start the selected package with `context-runner run --foreground --probation`. Read the ready line containing its package version and PID. No ordinary task is claimed yet.
+3. Run `context-runner canary VERSION PID CHALLENGE`. The private socket routes the challenge to that running instance. Exit zero requires `claim`, `followUp`, `cancel` and `unauthorizedRefused` all true. A failure returns `failedCheck` and `detail`. Reject a different version, PID or challenge.
+4. Only after independent acceptance, run `context-runner enable VERSION PID`. To roll back, drain the candidate and start the known-good package with `run --foreground --live`.
+
+Standalone `context-runner canary` tests the invoking package. Both modes use an isolated loopback MCP outbox, a temporary project and a deterministic native executable. They exercise the real transport, claim journal, worker, follow-up, cancellation signal and cross-project refusal without using customer work or credentials. They do not check hosted connectivity. For a dedicated test endpoint, `runCanary({ connect })` takes a `CanaryPeer` that supplies the isolated outbox, client and receipts.
 
 ## Manage your connection
 

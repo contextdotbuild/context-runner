@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { Journal } from "../dist/journal.js";
 import { project } from "../dist/projects.js";
 import { binaries, command, exec, mock, readTape, temporary, until } from "./helpers.mjs";
 
@@ -104,6 +105,11 @@ for (const engine of ["claude", "codex"]) {
         report.outboxId === interrupted.outboxId && report.status === "running"));
       await until(async () => (await readTape(shim.tape)).some(item => item.input === "hang" && item.id === hung.externalThreadId));
       assert.equal(await pid(), systemdPID);
+      const journal = new Journal(join(runnerHome, "journal.sqlite"));
+      const [{ spoolId }] = journal.unfinished();
+      const worker = journal.lane(spoolId);
+      assert.match(worker.scopeUnit, /^context-lane-.*\.scope$/);
+      assert.ok((await readFile("/proc/" + worker.pid + "/cgroup", "utf8")).includes(worker.scopeUnit));
       const processInfo = await exec("ps", ["-o", "pid,ppid,args", "-p", String(systemdPID)]);
       assert.ok(processInfo.stdout.includes(runnerHome) && processInfo.stdout.includes(config.id));
       await systemctl("kill", "--kill-whom=main", "--signal=KILL", name);
@@ -113,11 +119,22 @@ for (const engine of ["claude", "codex"]) {
       }, 15_000);
       // A redelivered lease must never submit the interrupted native turn again.
       state.commands.push(interrupted);
-      const recovered = await until(() => summary(interrupted.outboxId));
+      await until(() => state.syncs.at(-1).openThreads?.some(thread => thread.externalThreadId === hung.externalThreadId &&
+        thread.status === "running") && journal.lane(spoolId).lastHeartbeatAt > worker.lastHeartbeatAt);
+      assert.equal(journal.lane(spoolId).pid, worker.pid);
+      assert.equal(journal.lane(spoolId).status, "running");
+      assert.equal(summary(interrupted.outboxId), undefined);
+      const stop = command(secondTarget.id, { kind: "cancel", externalThreadId: hung.externalThreadId,
+        text: "", taskId: interrupted.taskId });
+      state.commands.push(stop);
+      await systemctl("kill", "--kill-whom=main", "--signal=HUP", name);
+      const recovered = await until(() => summary(stop.outboxId));
+      assert.equal(journal.lane(spoolId).status, "cancelled");
+      journal.close();
       assert.equal(recovered.status, "cancelled");
       assert.equal(recovered.resumable, false);
       assert.equal(recovered.externalThreadId, hung.externalThreadId);
-      assert.match(recovered.summary, /stopped during this turn/);
+      assert.match(recovered.summary, /cancelled/);
 
       const afterCrash = command(target.id, { kind: "message", externalThreadId: first.externalThreadId, text: "follow-up after restart" });
       state.commands.push(afterCrash);

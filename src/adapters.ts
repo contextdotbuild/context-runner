@@ -5,11 +5,16 @@ import { closeSync, constants, openSync, fstatSync, fsyncSync, readSync } from "
 import { delimiter, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { stripVTControlCharacters } from "node:util";
+import { depths, type BuildDepth, type ExecutionMode } from "./profile.js";
+import type { Installed } from "./toolkit.js";
 import { isReasoningLevel, record, RunnerError, type RunnerKind, type Report, type StartOptions } from "./protocol.js";
 
-type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl">;
+export type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl">;
 type DecoderCallbacks = { session: (id: string) => void; result: (outcome: Outcome) => void };
-type TurnOptions = {
+export type TurnOptions = {
+  executionMode?: ExecutionMode;
+  buildDepth?: BuildDepth;
+  toolkit?: Installed[];
   kind: RunnerKind;
   cwd: string;
   binary: string;
@@ -338,7 +343,13 @@ async function supervise(
   await new Promise<void>((resolve, reject) => {
     // Nested-provider and Git routing variables describe the caller, not the approved project.
     const env = cliEnv(options.path);
-    const ownGroup = process.platform !== "darwin";
+    if (options.executionMode) env.CONTEXT_EXECUTION_MODE = options.readOnly ? "read_only" : options.executionMode;
+    if (options.buildDepth) {
+      env.CONTEXT_BUILD_DEPTH = options.buildDepth;
+      env.CONTEXT_BUILD_POLICY = JSON.stringify(depths[options.buildDepth]);
+    }
+    if (options.toolkit) env.CONTEXT_VETTED_TOOLS = JSON.stringify(options.toolkit);
+    const ownGroup = process.platform !== "win32";
     const child = spawn(options.binary, args, {
       cwd: options.cwd, env, stdio: ["pipe", file, "pipe"], detached: ownGroup,
     });
@@ -358,7 +369,6 @@ async function supervise(
     let force: NodeJS.Timeout | undefined;
     const signalGroup = (signal: NodeJS.Signals) => {
       if (child.pid) {
-        // On macOS the CLI stays in the LaunchAgent's group so launchd cleans it up if the service exits.
         try { if (ownGroup) process.kill(-child.pid, signal); else child.kill(signal); } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
         }

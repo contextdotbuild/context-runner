@@ -156,3 +156,17 @@ test("a definitive connection mismatch rolls back immediately", async t => {
   await start();
   await checkFallback("check_in_refused");
 });
+
+test("a requested service restart resumes the same deadline, while an unexpected exit rolls back", async t => {
+  const { paths, folder, release, previous, start, checkFallback } = await candidate(t);
+  const cli = join(folder, "dist", "cli.js");
+  await writeFile(cli, 'process.emit("SIGTERM");');
+  await start();
+  assert.deepEqual(await readLauncher(paths), { release, previous });
+  const deadline = verificationDeadline(folder);
+  await start();
+  assert.equal(verificationDeadline(folder), deadline);
+  await writeFile(cli, "process.exit(0);");
+  await start();
+  await checkFallback("interrupted");
+});

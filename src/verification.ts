@@ -1,5 +1,5 @@
 // This module is also embedded in launch.mjs. Keep it independent of the candidate's imports.
-import { existsSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
@@ -44,7 +44,19 @@ export function watchCandidate(root: string, candidate: string, fallback: string
   const folder = join(root, "installed", candidate);
   const starts = join(folder, "starts");
   const fail = (reason: RollbackReason) => rollback(root, candidate, fallback, reason);
-  process.once("exit", code => fail(code ? "startup_failed" : "interrupted"));
+  // A service-file repair can deliberately restart the candidate while it is still starting.
+  // Allow that clean shutdown to resume the same trial, without extending its deadline.
+  let stopping = false;
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.once(signal, () => {
+      stopping = true;
+      if (!process.listenerCount(signal)) process.exit(0); // Before the CLI installed its shutdown handler.
+    });
+  }
+  process.once("exit", code => {
+    if (stopping && !code) rmSync(starts, { force: true });
+    else fail(code ? "startup_failed" : "interrupted");
+  });
   if (existsSync(starts)) {
     fail("interrupted");
     process.exit(0);

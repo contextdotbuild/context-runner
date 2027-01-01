@@ -142,7 +142,7 @@ for (const tag of ["v0.1.0", "v0.1.1"]) {
     });
 }
 
-test("connect on a connected machine updates it in place, and a 0.3.0 service finishes its task before it restarts",
+test("connect on a connected machine updates it in place, and the replacement inherits a running task",
   { skip: process.platform !== "linux", timeout: 120_000 }, async t => {
     const m = await machine(t);
     await m.invoke(await release("v0.1.1"), ["connect", "claude", "--url", m.url], m.mobile);
@@ -161,7 +161,7 @@ test("connect on a connected machine updates it in place, and a 0.3.0 service fi
     await until(() => m.shared().some(item => item.name === "billing"));
     await assert.rejects(m.invoke(cli, ["connect", "codex", "--url", m.url], outside), /connected with Claude Code/);
 
-    // The 0.3.0 service now running drains itself for the next release.
+    // The service now running can detach workers during the next release.
     const { projects: [mobile] } = await m.config();
     const task = command(mobile.id, { text: "sleep 3" });
     m.state.commands.push(task);
@@ -169,7 +169,7 @@ test("connect on a connected machine updates it in place, and a 0.3.0 service fi
     await until(() => m.state.reports.find(report => report.outboxId === task.outboxId && report.status === "running"));
     const before = await m.pid(name);
     const next = await m.invoke(await later("9.9.9"), ["update"]);
-    assert.match(next.stdout, /A coding task is running\. The runner moves to version 9\.9\.9 when it finishes/);
+    assert.match(next.stdout, /keep running while the service moves to version 9\.9\.9/);
     const finished = await until(() => m.state.reports.find(report => report.outboxId === task.outboxId && report.summary), 20_000);
     assert.equal(finished.summary, "Claude replied: sleep 3");
     await until(async () => (await m.health()).version === "9.9.9" && (await m.health()).checkedAt, 30_000);

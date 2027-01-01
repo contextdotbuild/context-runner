@@ -1,3 +1,4 @@
+import type { BuildDepth } from "./profile.js";
 export const version = 1;
 export const targetLimit = 100;
 export const threadLimit = 50;
@@ -16,7 +17,7 @@ export type OpenThread = {
   updatedAt: number;
 };
 export type ReasoningLevel = "low" | "medium" | "high" | "xhigh";
-export type StartOptions = { model?: string; reasoningLevel?: ReasoningLevel; baseBranch?: string };
+export type StartOptions = { buildDepth?: BuildDepth; model?: string; reasoningLevel?: ReasoningLevel; baseBranch?: string };
 export type Command = {
   outboxId: string;
   taskId: string;
@@ -93,7 +94,10 @@ function parseStartOptions(value: unknown): StartOptions {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new RunnerOptionInvalid("Context returned invalid coding start options.");
   }
-  const { model, reasoningLevel, baseBranch } = record(value);
+  const { model, reasoningLevel, baseBranch, buildDepth } = record(value);
+  if (buildDepth !== undefined && buildDepth !== "quick_change" && buildDepth !== "verified_build") {
+    throw new RunnerOptionInvalid("Context returned an unsupported build depth.");
+  }
   if (model !== undefined && (typeof model !== "string" || !modelPattern.test(model))) {
     throw new RunnerOptionInvalid("Context returned an invalid coding model.");
   }
@@ -105,7 +109,7 @@ function parseStartOptions(value: unknown): StartOptions {
       baseBranch.split("/").some(part => !part || part.startsWith(".") || part.endsWith(".lock")))) {
     throw new RunnerOptionInvalid("Context returned an invalid coding base branch.");
   }
-  return { model, reasoningLevel, baseBranch };
+  return { model, reasoningLevel, baseBranch, ...(buildDepth ? { buildDepth } : {}) };
 }
 
 function parseCommand(value: unknown): Command {

@@ -30,7 +30,7 @@ jobs:
           npm pack --pack-destination "$scratch"
           cd "$scratch"
           npx --yes "git+file://$GITHUB_WORKSPACE" --help
-          npx --yes ./contextbuild-runner-*.tgz --help
+          npx --yes ./contextbuild-factory-*.tgz --help
 
   # Installs the runner from tag v0.1.0 as a real systemd service, then runs the update a person pastes. The launchd
   # proof needs a Mac runner of our own; none is registered yet.

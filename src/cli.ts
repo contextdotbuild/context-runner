@@ -5,8 +5,13 @@ import { readdir, rm, rmdir } from "node:fs/promises";
 import { delimiter, isAbsolute, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { control, requestControl } from "./control.js";
+import { runCanary } from "./canary.js";
+import { buildDepth, executionProfile, type BuildDepth } from "./profile.js";
+import { probeToolkit } from "./toolkit.js";
 import { findBinary, label } from "./adapters.js";
-import { busy, lock } from "./journal.js";
+import { workerPresent } from "./lane.js";
+import { busy, Journal, lock } from "./journal.js";
 import { authorize, loadConnection, production, revoke, runnerEndpoint, staging } from "./oauth.js";
 import { nearby, nearbyLimit, project, pruneWorktrees, type Project } from "./projects.js";
 import { bounded, RunnerError, targetLimit, type RunnerKind } from "./protocol.js";
@@ -21,20 +26,26 @@ const line = `npx --yes github:${releaseRepository}`;
 const usage = `Connect once and run coding tasks from Context.
 
   context-runner connect <claude|codex> [--project <dir>...] [--name <label>]
-                         [--url <mcp-runner-url> | --staging] [--full-access]
+                         [--url <mcp-runner-url> | --staging] [--full-access | --yolo]
+                         [--build-depth quick_change|verified_build]
+  context-runner canary [<version> <pid> <challenge>]
+  context-runner enable <version> <pid>
+  context-runner toolkit
   context-runner update
   context-runner status
   context-runner add <dir> (alias: add-project)
   context-runner remove-project <dir>
   context-runner auto-update <on|off>
   context-runner logs
-  context-runner run --foreground
+  context-runner run --foreground [--probation | --live]
   context-runner disconnect
 
 Run any of these with: ${line} <command>`;
 
 const controller = new AbortController();
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => controller.abort());
+
+process.once("SIGUSR2", () => controller.abort("upgrade_drain"));
 
 function browser(url: string) {
   console.log("Authorize the runner in your browser. If it does not open, open this URL:\n" + url);
@@ -78,6 +89,19 @@ async function clearInstallation(paths: Paths, config: Config) {
   }
   if (!unlock) throw new RunnerError("The runner is still stopping. Run disconnect again.");
   try {
+    // The service may already have drained, leaving no parent to stop these workers.
+    if (busy(paths.journal)) {
+      const journal = new Journal(paths.journal);
+      try {
+        const active = journal.unfinished().filter(claim => journal.lane(claim.spoolId)?.status === "running");
+        for (const claim of active) journal.requestStop(claim.spoolId, "withdrawn");
+        const deadline = Date.now() + 10_000;
+        while (active.some(claim => workerPresent(resolve(paths.spool, claim.spoolId)))) {
+          if (Date.now() >= deadline) throw new RunnerError("A worker is still stopping. Run disconnect again.");
+          await wait(100);
+        }
+      } finally { journal.close(); }
+    }
     let revoked = false;
     const raw = await paths.secrets.read();
     try {
@@ -86,7 +110,7 @@ async function clearInstallation(paths: Paths, config: Config) {
     await paths.secrets.clear();
     if (stopError) throw stopError;
     const preserved = await pruneWorktrees(paths.worktrees);
-    for (const path of [paths.launcher, paths.journal, paths.journal + "-wal", paths.journal + "-shm", paths.status, paths.updates, paths.logs]) {
+    for (const path of [paths.launcher, paths.journal, paths.journal + "-wal", paths.journal + "-shm", paths.status, paths.updates, paths.logs, resolve(paths.root, "factory.sock")]) {
       await removeFile(path);
     }
     for (const directory of [paths.installed, paths.spool]) await rm(directory, { recursive: true, force: true });
@@ -115,6 +139,7 @@ async function connect(paths: Paths, args: string[]) {
     options: {
       project: { type: "string", multiple: true }, name: { type: "string" },
       url: { type: "string" }, staging: { type: "boolean" }, "full-access": { type: "boolean" },
+      yolo: { type: "boolean" }, "build-depth": { type: "string" },
     },
   });
   if (positionals.length !== 1 || !["claude", "codex"].includes(positionals[0])) throw new RunnerError("Choose claude or codex.");
@@ -123,6 +148,8 @@ async function connect(paths: Paths, args: string[]) {
   const name = (values.name ?? label(kind)).trim();
   if (!bounded(name)) throw new RunnerError("Use a runner name between 1 and 256 characters.");
   const url = runnerEndpoint(values.url ?? (values.staging ? staging : production));
+  const fullAccess = values["full-access"] || values.yolo;
+  const depth = values["build-depth"] === undefined ? undefined : buildDepth(values["build-depth"]);
   const existing = await readConfig(paths);
   if (existing) {
     // Connecting again keeps the sign-in and updates the runner in place.
@@ -134,12 +161,12 @@ async function connect(paths: Paths, args: string[]) {
     if (raw && (values.url || values.staging) && loadConnection(raw).runnerUrl !== url) {
       throw new RunnerError("This runner is connected to another Context address. To switch, run disconnect first.");
     }
-    if (values["full-access"] && !existing.fullAccess) {
+    if (fullAccess && !existing.fullAccess) {
       throw new RunnerError("This runner has workspace access. To give full access, run disconnect, then connect with --full-access.");
     }
     const here = values.project ? undefined : await project(process.cwd()).catch(() => undefined);
     const named = values.project ? await Promise.all(values.project.map(project)) : here?.git ? [here] : [];
-    return update(paths, { named, name: values.name === undefined ? undefined : name });
+    return update(paths, { named, depth, name: values.name === undefined ? undefined : name });
   }
   const path = executablePath();
   system();
@@ -149,7 +176,7 @@ async function connect(paths: Paths, args: string[]) {
   for (const item of projects) checkProjectScope(paths, item.path);
   if (projects.length > targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
   const config: Config = { id: randomBytes(10).toString("hex"), kind, name, path, projects,
-    fullAccess: values["full-access"] ?? false };
+    ...executionProfile({ provisioned: process.env.CONTEXT_RUNNER_PROVISIONED, fullAccess, depth }) };
   await management(paths, async () => {
     if (await readConfig(paths)) throw new RunnerError("A runner is already configured. Run connect again to update it.");
     const found = await share(paths, config, []);
@@ -227,7 +254,7 @@ function shared(config: Config, { added, left }: { added: number; left: number }
 }
 
 /** Installs this version, keeps the sign-in and connection, and restarts the service between tasks. */
-async function update(paths: Paths, { named = [], name, fromService }: { named?: Project[]; name?: string; fromService?: string }) {
+async function update(paths: Paths, { named = [], name, depth, fromService }: { depth?: BuildDepth; named?: Project[]; name?: string; fromService?: string }) {
   const version = await packageVersion();
   if (fromService !== undefined && fromService !== version) {
     throw new RunnerError(`This copy of the runner is version ${version}, not ${fromService}.`);
@@ -240,6 +267,7 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
       throw new RunnerError(`This runner already has version ${installed}, which is newer than ${version}.`);
     }
     if (name !== undefined) config.name = name;
+    if (depth !== undefined) config.buildDepth = depth;
     const found = await share(paths, config, named);
     const { release } = await installRelease(paths);
     await saveConfig(paths, config);
@@ -255,7 +283,7 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
     let waiting = false;
     if (running && busy(paths.journal)) {
       waiting = true;
-      // Release 0.3.0 and later finish running turns, then restart into the installed release by themselves.
+      // Recent releases can hand off live workers. Older releases wait until idle.
       // A 0.1.x service, or a service file to repair, waits for a small process that acts once no task runs.
       if (health?.version && !repair) await manager.wake();
       else await restartWhenIdle(paths, config.id, version, repair !== undefined);
@@ -266,7 +294,9 @@ async function update(paths: Paths, { named = [], name, fromService }: { named?:
       else await manager.restart();
     }
     if (repair) console.log("The background service now starts Node.js from a path that lasts across Node.js upgrades.");
-    if (waiting) {
+    if (waiting && health?.detachedLanes && !repair) {
+      console.log(`A coding task is running. It will keep running while the service moves to version ${version}.`);
+    } else if (waiting) {
       console.log(`A coding task is running. The runner moves to version ${version} when it finishes. You can close this terminal.`);
     } else if (await checkedIn(paths, manager, config.id, version, release, since, running ? health?.pid : undefined)) {
       console.log(`Context Runner ${version} is running and checked in with Context. You stay connected. You can close this terminal.`);
@@ -378,6 +408,18 @@ async function main([command, ...args]: string[]) {
     return waitAndRestart(statePaths(resolve(args[0])), args[1], args[2], args.length === 4);
   }
   const paths = statePaths();
+  if (command === "canary" || command === "enable") {
+    const receipt = command === "canary" && !args.length
+      ? await runCanary({ signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)]) })
+      : await requestControl(paths, command, args);
+    console.log(JSON.stringify(receipt));
+    if (receipt.ok !== true) process.exitCode = 1;
+    return;
+  }
+  if (command === "toolkit" && !args.length) {
+    console.log(JSON.stringify(await probeToolkit((await readConfig(paths))?.path ?? executablePath(), controller.signal)));
+    return;
+  }
   if (command === "connect") return connect(paths, args);
   if (command === "update") {
     const { values } = parseArgs({ args, options: { "from-service": { type: "string" } } });
@@ -398,9 +440,11 @@ async function main([command, ...args]: string[]) {
     if (args.length !== 1) throw new RunnerError(`Usage: context-runner ${command} <dir>`);
     return changeProject(paths, command === "add" ? "add-project" : command, args[0]);
   }
-  if (command === "run" && args.length === 1 && args[0] === "--foreground") {
+  if (command === "run" && args[0] === "--foreground" &&
+      (args.length === 1 || (args.length === 2 && ["--probation", "--live"].includes(args[1])))) {
     const config = await requiredConfig(paths);
-    await run(paths, "foreground", config.id, controller.signal);
+    await run(paths, "foreground", config.id, controller.signal, undefined, args[1] ?
+      (paths, version, signal) => control(paths, version, args[1] === "--probation", signal) : undefined);
     return;
   }
   if (args.length) throw new RunnerError("Run context-runner --help for available commands.");

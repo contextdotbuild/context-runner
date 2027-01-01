@@ -1,5 +1,5 @@
 {
-  "name": "@contextbuild/runner",
+  "name": "@contextbuild/factory",
   "version": "0.3.5",
   "description": "Persistent Context runner for Claude Code and Codex",
   "license": "MIT",
@@ -16,6 +16,8 @@
     "access": "public"
   },
   "type": "module",
+  "main": "./dist/factory.js",
+  "types": "./dist/factory.d.ts",
   "bin": {
     "context-runner": "./dist/cli.js"
   },

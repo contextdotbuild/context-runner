@@ -302,7 +302,7 @@ export class Runner {
         const summary = reason === "shutdown" ? "The runner stopped during the turn. Check the local workspace." : message(error);
         const blocked = Boolean(turn.session && invoked);
         this.journal.finish(claim, session, {
-          status: blocked ? "cancelled" : "failed",
+          status: reason === "shutdown" && blocked ? "cancelled" : "failed",
           ...(blocked ? { resumable: false } : {}),
           summary,
         }, blocked ? "blocked" : undefined);

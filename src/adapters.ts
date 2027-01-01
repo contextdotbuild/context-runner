@@ -4,6 +4,7 @@ import { access, readFile, stat } from "node:fs/promises";
 import { closeSync, constants, openSync, fstatSync, fsyncSync, readSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { stripVTControlCharacters } from "node:util";
 import { isReasoningLevel, record, RunnerError, type RunnerKind, type Report, type StartOptions } from "./protocol.js";
 
 type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl">;
@@ -32,6 +33,28 @@ const nativeId = (value: unknown): value is string => typeof value === "string" 
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 const prPattern = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/])/u;
 const maxOutput = 4 * 1024 * 1024;
+const maxStderr = 8 * 1024;
+const maxDiagnostic = 1_200;
+const credentialField = /(?:authorization|cookie|token|password|secret|api[_ -]?key)["']?\s*[:=]|\b(?:bearer|basic)\s+\S+/iu;
+const credentialValue = /:\/\/[^\s/]*@|:\/\/\S*\?|\b(?:sk-|gh[pousr]_|github_pat_)\S+|[A-Za-z0-9_+-]{32,}/u;
+
+/** Plain-text CLI diagnostic from stderr or non-JSON stdout when a CLI exits without a structured result. */
+function diagnosticText(text: string): string | undefined {
+  const plain = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim();
+  if (!plain || /-----BEGIN .*PRIVATE KEY-----/u.test(plain)) return;
+  // Keep raw records and truncated JSON out of the diagnostic.
+  if ((plain.startsWith("{") || plain.startsWith("[")) && parseJson(plain)) return;
+  if (/^[ \t]*(?:\{|\[)\s*["{]/mu.test(plain)) return;
+  const cleaned = plain
+    .split(/[\r\n]+/u)
+    .map(line => line.trim())
+    .filter(line => line && !/^at\s+\S+/u.test(line) && !credentialField.test(line) && !credentialValue.test(line))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > maxDiagnostic ? before(cleaned, maxDiagnostic - 1).trimEnd() + "…" : cleaned;
+}
 
 export async function findBinary(kind: RunnerKind, path: string) {
   const binary = names[kind];
@@ -168,7 +191,7 @@ export function launchArgs(
 }
 
 function parseJson(text: string) {
-  try { return record(JSON.parse(text)); } catch { return {}; }
+  try { return record(JSON.parse(text)); } catch { return undefined; }
 }
 
 /** The longest summary Context shows in the conversation. */
@@ -215,6 +238,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
   let buffer = "";
   let text: string | undefined;
   let failure: string | undefined;
+  let plainFailure: string | undefined;
   function attach(id: unknown) {
     if (!nativeId(id) || (expected && id !== expected) || (observed && id !== observed)) {
       throw new RunnerError("The native CLI did not confirm the expected session.");
@@ -229,6 +253,10 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
   function event(line: string) {
     if (finished) return;
     const event = parseJson(line);
+    if (!event) {
+      plainFailure ??= diagnosticText(line);
+      return;
+    }
     if (event.type === "thread.started") attach(event.thread_id);
     if (event.type === "item.completed") {
       const item = record(event.item);
@@ -251,7 +279,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
       if (buffer.length > maxOutput) throw new RunnerError("The native CLI exceeded the structured output limit.");
       if (kind === "claude_code") {
         const data = parseJson(buffer);
-        if (data.type !== "result") return;
+        if (data?.type !== "result") return;
         const failed = data.is_error === true || data.subtype !== "success";
         if (data.session_id !== undefined || !failed) attach(data.session_id);
         const errors = Array.isArray(data.errors) ? data.errors.filter(error => typeof error === "string").join("\n") : undefined;
@@ -267,6 +295,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
     },
     end() {
       if (kind === "codex" && buffer.trim()) event(buffer);
+      if (!finished && !failure) failure = plainFailure ?? diagnosticText(buffer);
       return { finished, failure };
     },
   };
@@ -311,7 +340,19 @@ async function supervise(
     const env = cliEnv(options.path);
     const ownGroup = process.platform !== "darwin";
     const child = spawn(options.binary, args, {
-      cwd: options.cwd, env, stdio: ["pipe", file, "ignore"], detached: ownGroup,
+      cwd: options.cwd, env, stdio: ["pipe", file, "pipe"], detached: ownGroup,
+    });
+    // Drain the pipe even after the capture limit so a noisy CLI can still exit.
+    const stderr = Buffer.alloc(maxStderr);
+    let stderrBytes = 0;
+    child.stderr?.on("error", () => undefined);
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (stderrBytes < maxStderr) stderrBytes += chunk.copy(stderr, stderrBytes);
+    });
+    // Descendants can inherit stderr and keep the child's close event waiting indefinitely.
+    let drain: NodeJS.Timeout | undefined;
+    child.once("exit", () => {
+      drain = setTimeout(() => child.stderr?.destroy(), 250);
     });
     let error: unknown;
     let force: NodeJS.Timeout | undefined;
@@ -361,6 +402,7 @@ async function supervise(
     child.stdin?.on("error", () => undefined);
     child.stdin?.end(options.prompt);
     child.once("close", (code, signal) => {
+      if (drain) clearTimeout(drain);
       clearTimeout(timer);
       clearInterval(reader);
       if (force) clearTimeout(force);
@@ -372,8 +414,12 @@ async function supervise(
         readOutput();
         output.push(decoder.end());
         const { finished, failure } = output.end();
-        if (!finished) throw new RunnerError(failure ??
-          `${label(options.kind)} exited without a structured result (${signal ?? code ?? "unknown status"}).`);
+        if (!finished) {
+          // Ignore an incomplete UTF-8 character at the capture boundary.
+          const stderrText = new StringDecoder("utf8").write(stderr.subarray(0, stderrBytes));
+          throw new RunnerError(failure ?? diagnosticText(stderrText) ??
+            `${label(options.kind)} exited without a structured result (${signal ?? code ?? "unknown status"}).`);
+        }
         resolve();
       } catch (failure) { reject(failure); }
     });

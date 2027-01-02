@@ -27,7 +27,21 @@ if (sleep) await new Promise(resolve => setTimeout(resolve, Number(sleep[1]) * 1
 // "long <characters>" replies with a report of that length.
 const long = /^long (\d+)$/.exec(input);
 
-if (input === "credentials stderr" || input === "credentials stdout") {
+if (["split stderr", "split stdout", "split structured"].includes(input)) {
+  const diagnostic = [
+    "Not logged in · Please run /login", "--password fixtureFlag",
+    "Cookie:", "session=fixtureSession; path=/", "Cookie: first=one;", "second=fixtureCookie",
+    "Error: sandbox required but unavailable: socat not installed",
+  ].join("\n");
+  if (input === "split stderr") console.error(diagnostic);
+  else if (input === "split stdout") console.log(diagnostic);
+  else {
+    const message = diagnostic + "\n" + "details ".repeat(1000) + "\nAuthorization:\nBearer fixtureAuth";
+    output(claude ? { type: "result", is_error: true, errors: message.split("\n"), session_id: id }
+      : { type: "turn.failed", error: { message } });
+  }
+  process.exitCode = 1;
+} else if (input === "credentials stderr" || input === "credentials stdout") {
   const diagnostic = [
     "Startup failed: --password supersecret --api-key=mysecret --token mytok",
     "Authorization:\n  Bearer secret123", "X-Api-Key:\n  keyval",

@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as wait } from "node:timers/promises";
 import { launchLane, workerPresent } from "./lane.js";
-import { recoverOutput, findBinary } from "./adapters.js";
+import { recoverOutput, findBinary, redactDiagnostic, redactFailure } from "./adapters.js";
 import { Journal, lock, type Claim, type Session, type StopReason } from "./journal.js";
 import { AccessWithdrawn, McpClient, TargetWithdrawn } from "./mcp.js";
 import { loadConnection } from "./oauth.js";
@@ -38,7 +38,8 @@ export function abilities(fullAccess: boolean): Ability[] {
   return [...(readOnlyCommands ? ["read_only" as const] : []), ...(fullAccess ? [] : ["sandbox" as const])];
 }
 const concurrentTurns = 2;
-const message = (error: unknown) => error instanceof RunnerError ? error.message : "The runner encountered a local error. Check its service logs.";
+const message = (error: unknown) => error instanceof RunnerError
+  ? redactDiagnostic(error.message) : "The runner encountered a local error. Check its service logs.";
 const cancelled = "The coding turn was cancelled.";
 
 export class PollWake {
@@ -133,7 +134,7 @@ export class Runner {
             if (!session) this.journal.attach(claim, id, cwd, claim.title, false);
             session = id;
           },
-          result: outcome => this.journal.finish(claim, session, outcome, session ? "idle" : undefined),
+          result: outcome => this.journal.finish(claim, session, redactFailure(outcome), session ? "idle" : undefined),
         });
       }
     } catch {
@@ -181,7 +182,8 @@ export class Runner {
       const current = await readConfig(this.paths);
       if (current?.disconnecting || !current) return;
       if (!targetId || (!disabled.has(targetId) && current.projects.some(project => project.id === targetId))) {
-        try { await this.transport.report(report, signal); } catch (error) {
+        // Older installations may have left an unmasked failure in the queue.
+        try { await this.transport.report(redactFailure(report), signal); } catch (error) {
           if (!(error instanceof RunnerError) || !error.definitive || error instanceof AccessWithdrawn) throw error;
           if (error instanceof TargetWithdrawn && report.status === "running") {
             for (const turn of this.active) {

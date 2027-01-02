@@ -1,7 +1,7 @@
 import { authorityOf, type Authority } from "./authority.js";
 import { SessionStore } from "./session-store.js";
 import { chmodSync } from "node:fs";
-import { redactDiagnostic } from "./adapters.js";
+import { redactDiagnostic, redactFailure } from "./adapters.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { BuildDepth, ExecutionMode } from "./profile.js";
@@ -247,6 +247,8 @@ export class Journal extends SessionStore {
   }
 
   private enqueue(claim: Claim, sessionId: string | undefined, outcome: Outcome) {
+    // Both the supervisor and detached workers write reports here.
+    outcome = redactFailure(outcome);
     if (outcome.receipt) this.set("execution",claim.spoolId,outcome.receipt);
     if (sessionId && this.session(sessionId)?.targetId === claim.targetId) {
       this.event(sessionId,{ ...outcome,summary: outcome.summary && redactDiagnostic(outcome.summary) });

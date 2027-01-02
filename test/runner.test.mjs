@@ -302,6 +302,56 @@ test("approved cancel stops the exact running native session and correlates the 
   assert.ok(!state.reports.some(item => item.outboxId === task.outboxId && item.status === "idle"));
 });
 
+for (const [mode, kind] of [
+  ["stderr", "codex"], ["stdout", "codex"], ["structured", "codex"], ["structured", "claude_code"],
+]) {
+  test(kind + " " + mode + " masks split credentials in SQLite and HTTP reports", async t => {
+    const { journal, target, runner, state, paths, config } = await fixture(t);
+    await saveConfig(paths, { ...config, kind });
+    state.commands.push(command(target.id, { text: "split " + mode }));
+    await runner.tick(signal());
+    const { report } = await until(() => journal.reports().find(item => item.report.status === "failed"));
+    assert.equal(state.attempts.length, 0);
+    const structured = mode === "structured";
+    const expected = ["Not logged in · Please run /login", "[redacted]", "[redacted]", "[redacted]",
+      "Error: sandbox required but unavailable: socat not installed"].join(structured ? "\n" : " ");
+    if (structured) {
+      assert.ok(report.summary.startsWith(expected + "\n"));
+      assert.ok(report.summary.endsWith("\n[redacted]"));
+      assert.equal(report.fullReport, expected + "\n" + "details ".repeat(1000) + "\n[redacted]");
+    } else {
+      assert.equal(report.summary, expected);
+      assert.equal(report.fullReport, undefined);
+    }
+    assert.doesNotMatch(JSON.stringify(journal.reports()), /fixture(?:Flag|Session|Cookie|Auth)/);
+    await runner.tick(signal());
+    const { receipt, ...wire } = report;
+    assert.deepEqual(state.reports.find(item => item.status === "failed"), wire);
+    assert.deepEqual(journal.reports(), []);
+  });
+}
+
+test("a failed report bypassing the decoder is masked at the journal boundary", async t => {
+  const { journal, target, runner, state, paths } = await fixture(t);
+  const claim = journal.begin(command(target.id));
+  const raw = { status: "failed", summary: "Failed: --password fixtureFlag",
+    fullReport: "Cookie:\nsession=fixtureSession\nPlease run /login" };
+  journal.finish(claim, undefined, raw);
+  const [{ report, seq }] = journal.reports();
+  assert.equal(report.summary, "Failed: [redacted]");
+  assert.equal(report.fullReport, "[redacted]\nPlease run /login");
+
+  // Simulate a pending report written before the upgrade.
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const db = new DatabaseSync(paths.journal);
+  try {
+    db.prepare("UPDATE reports SET payload = ? WHERE seq = ?").run(JSON.stringify({ ...report, ...raw }), seq);
+  } finally { db.close(); }
+  await runner.tick(signal());
+  assert.deepEqual(state.reports, [report]);
+  assert.deepEqual(journal.reports(), []);
+});
+
 for (const stream of ["stderr", "stdout"]) {
   test("startup credentials on " + stream + " are masked in SQLite before delivery", async t => {
     const { journal, target, runner, state } = await fixture(t);

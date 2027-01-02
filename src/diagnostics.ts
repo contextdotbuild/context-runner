@@ -47,8 +47,16 @@ export function normalizeDiagnostic(text: string) {
     .replace(/\r\n?/gu, "\n");
 }
 
-export function redactDiagnostic(text: string) {
-  const masked = normalizeDiagnostic(text)
+export function redactDiagnostic(text: string, preserveFormatting = false) {
+  const normalized = normalizeDiagnostic(text);
+  const masked = redactContent(normalized);
+  // Legacy session output can contain either a failure or a successful reply.
+  return preserveFormatting && masked === normalized ? redactContent(text) : masked;
+}
+
+// Source patches, prompts and completed work must keep their original line boundaries.
+export function redactContent(text: string) {
+  const masked = text
     // The capture limit can cut a key off before the end marker.
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/giu, "[redacted]")
     .replace(/(?<![\w+.-])[a-z][\w+.-]*:\/\/\S*\?\S*/giu, "[redacted]")

@@ -328,3 +328,16 @@ test("a credential spanning the summary cut is masked before either end is selec
     assert.equal(outcome.fullReport, undefined);
   }
 });
+
+test("fallback diagnostics suppress raw records and never keep a partial oversized line", () => {
+  function decode(kind, text) {
+    const decoder = outputDecoder(kind, undefined, { session() { assert.fail(); }, result() { assert.fail(); } });
+    decoder.push(text);
+    return decoder.end().failure;
+  }
+  const raw = JSON.stringify({ token: "FixtureMarker", detail: "metadata" });
+  assert.equal(decode("codex", JSON.stringify({ type: "error", message: raw })), undefined);
+  for (const kind of ["codex", "claude_code"]) {
+    assert.equal(decode(kind, "Please run /login\n" + "a ".repeat(5000) + "FixtureMarker\nignored"), "Please run /login");
+  }
+});

@@ -562,3 +562,19 @@ test("recovered failures and legacy session reads mask credentials before return
   checkMasked(result.timeline.items.at(-1).summary);
   checkMasked(result.outline.at(-1).summary);
 });
+
+test("successful session output and timeline keep shell commands on their original lines", async t => {
+  const { journal, target, paths } = await fixture(t);
+  const claim = journal.begin(command(target.id));
+  const id = randomUUID();
+  const summary = "first \\\n  second\nthird-\nfourth";
+  journal.attach(claim, id, target.path, "Test", false);
+  journal.patch(id, { output: summary });
+  journal.finish(claim, id, { status: "idle", summary }, "idle");
+  const { result } = await liveRead({
+    kind: "inspect", requestId: "read", externalThreadId: id, sections: ["timeline", "output", "outline"],
+  }, journal, new Map([[target.id, target]]), paths.worktrees, signal());
+  assert.equal(result.output.text, summary);
+  assert.equal(result.timeline.items.at(-1).summary, summary);
+  assert.equal(result.outline.at(-1).summary, summary);
+});

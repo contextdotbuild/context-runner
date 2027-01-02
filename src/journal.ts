@@ -1,7 +1,8 @@
 import { authorityOf, type Authority } from "./authority.js";
 import { SessionStore } from "./session-store.js";
 import { chmodSync } from "node:fs";
-import { redactDiagnostic, redactFailure } from "./adapters.js";
+import { redactFailure } from "./adapters.js";
+import { redactContent } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { BuildDepth, ExecutionMode } from "./profile.js";
@@ -251,7 +252,7 @@ export class Journal extends SessionStore {
     outcome = redactFailure(outcome);
     if (outcome.receipt) this.set("execution",claim.spoolId,outcome.receipt);
     if (sessionId && this.session(sessionId)?.targetId === claim.targetId) {
-      this.event(sessionId,{ ...outcome,summary: outcome.summary && redactDiagnostic(outcome.summary) });
+      this.event(sessionId,{ ...outcome,summary: outcome.summary && redactContent(outcome.summary) });
     }
     const report: Report = {
       contractVersion: version, reportId: randomUUID(), taskId: claim.taskId || undefined, outboxId: claim.outboxId,

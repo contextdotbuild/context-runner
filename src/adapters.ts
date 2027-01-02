@@ -58,13 +58,15 @@ export function redactFailure<T extends Outcome>(outcome: T): T {
 
 /** Plain-text CLI diagnostic from stderr or non-JSON stdout when a CLI exits without a structured result. */
 function diagnosticText(text: string): string | undefined {
-  const plain = normalizeDiagnostic(text).trim();
+  // A raw stdout fallback may contain the entire structured-output buffer.
+  const complete = text.length <= maxDiagnosticInput ? text : text.slice(0, text.lastIndexOf("\n", maxDiagnosticInput) + 1);
+  const plain = normalizeDiagnostic(complete).trim();
   if (!plain) return;
   // Keep raw records and truncated JSON out of the diagnostic.
   if ((plain.startsWith("{") || plain.startsWith("[")) && parseJson(plain)) return;
   if (/^[ \t]*(?:\{|\[)\s*["{]/mu.test(plain)) return;
   const masked = redactDiagnostic(plain.replace(/^[ \t]*at[ \t]+\S+.*$/gmu, ""));
-  const cleaned = redactDiagnostic(masked.slice(0, maxDiagnosticInput).replace(/\s+/g, " ").trim());
+  const cleaned = redactDiagnostic(masked.replace(/\s+/g, " ").trim());
   if (!cleaned) return undefined;
   return cleaned.length > maxDiagnostic ? before(cleaned, maxDiagnostic - 1).trimEnd() + "…" : cleaned;
 }
@@ -268,6 +270,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
   let text: string | undefined;
   let failure: string | undefined;
   let plainFailure = "";
+  let capturePlain = true;
   function attach(id: unknown) {
     if (!nativeId(id) || (expected && id !== expected) || (observed && id !== observed)) {
       throw new RunnerError("The native CLI did not confirm the expected session.");
@@ -284,7 +287,9 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
     const event = parseJson(line);
     if (!event) {
       // Keep split headers and key blocks together until the diagnostic is sanitized.
-      plainFailure += line + "\n";
+      // Stop at the first line that does not fit. Never keep just part of a credential.
+      if (plainFailure.length + line.length + 1 > maxDiagnosticInput) capturePlain = false;
+      if (capturePlain) plainFailure += line + "\n";
       return;
     }
     if (typeof event.model === "string") callbacks.observedModel?.(event.model);
@@ -293,9 +298,11 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
       const item = record(event.item);
       if (item.type === "agent_message") text = summaryText(item.text) ?? text;
     }
-    if (event.type === "error") failure = failureText(event.message);
+    if (event.type === "error") {
+      failure = typeof event.message === "string" && event.message.trim() ? event.message : undefined;
+    }
     if (event.type === "turn.failed") {
-      finish(failed(record(event.error).message, failure ?? "Codex could not complete the turn."));
+      finish(failed(record(event.error).message, failureText(failure) ?? "Codex could not complete the turn."));
     }
     if (event.type === "turn.completed") {
       if (!observed) throw new RunnerError("Codex finished without confirming a native session ID.");
@@ -328,8 +335,8 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
     },
     end() {
       if (kind === "codex" && buffer.trim()) event(buffer);
-      if (!finished) failure = diagnosticText(failure ?? (kind === "codex" ? plainFailure : buffer));
-      return { finished, failure };
+      // Inspect the original record before masking can change its JSON syntax.
+      return { finished, failure: finished ? undefined : diagnosticText(failure ?? (kind === "codex" ? plainFailure : buffer)) };
     },
   };
 }

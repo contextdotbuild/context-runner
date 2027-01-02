@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { redactDiagnostic } from "./adapters.js";
+import { redactContent, redactDiagnostic } from "./diagnostics.js";
 import type { ReadRequest, ReadResult } from "./controls.js";
 import type { Journal, Session } from "./journal.js";
 import { checkSessionDirectory, type Project } from "./projects.js";
@@ -17,7 +17,7 @@ async function diff(cwd: string, path?: string) {
   const files = (await git("--name-only", "-z", "HEAD", "--")).split("\0").filter(Boolean);
   if (!path) return { files: files.slice(0, 100).map((path) => ({ path })) };
   if (!files.includes(path)) throw new Error();
-  const patch = redactDiagnostic(await git("HEAD", "--", path));
+  const patch = redactContent(await git("HEAD", "--", path));
   return { patch: { path, content: patch.slice(0, 16000), truncated: patch.length > 16000 } };
 }
 
@@ -85,12 +85,15 @@ export async function liveRead(
           reasoningLevel: t.options?.reasoningLevel,
         },
       };
-      if (sections.has("output") || sections.has("summary"))
-        result.output = { text: redactDiagnostic(t.output ?? ""), truncated: t.output?.length === 32000 };
+      if (sections.has("output") || sections.has("summary")) {
+        const output = t.output ?? "";
+        result.output = { text: redactDiagnostic(output, true), truncated: output.length === 32000 };
+      }
       if (sections.has("timeline") || sections.has("outline")) {
         // Older workers could persist partially normalized failures.
         const timeline = journal.timeline(s.id).map(e => ({
-          seq: e.seq, status: e.status, at: e.at, summary: typeof e.summary === "string" ? redactDiagnostic(e.summary) : e.summary,
+          seq: e.seq, status: e.status, at: e.at,
+          summary: e.status === "failed" && typeof e.summary === "string" ? redactDiagnostic(e.summary) : e.summary,
         }));
         if (sections.has("timeline")) {
           const items = timeline.filter(e => !request.timelineCursor || Number(e.seq) < Number(request.timelineCursor));
@@ -107,7 +110,7 @@ export async function liveRead(
       if (sections.has("queue"))
         result.queue = journal
           .queued(s.id)
-          .map((q) => ({ id: q.id, text: redactDiagnostic(q.command.text), createdAt: q.createdAt }));
+          .map((q) => ({ id: q.id, text: redactContent(q.command.text), createdAt: q.createdAt }));
       if (sections.has("context")) result.context = { receipt: t.receipt, compact: t.compact };
       if (sections.has("diff")) {
         const target = projects.get(s.targetId)!;

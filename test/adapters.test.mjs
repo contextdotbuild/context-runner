@@ -168,7 +168,9 @@ test("startup diagnostics mask credentials before whitespace folding, including 
       "apikey", "secret", "client-secret", "private-key", "auth", "bearer", "cookie"].flatMap(flag =>
       [`--${flag} fixtureValue`, `--${flag}="two words"`]),
     "--password two\\ words", "--password \\\n  fixtureValue", "--token 'two\\' words'",
-    "Cookie: first=one;\n second=two", "X-Api-\nKey: fixtureValue",
+    "Cookie: first=one;\n second=two", "Cookie: first=one;\nsecond=two",
+    "Cookie:\nsession=fixture; path=/", "Set-Cookie:\nauth=fixture;\nother=two",
+    "Cookie:\n\"first=one\"; second=two", "Authorization:\nBearer fixtureValue", "X-Api-\nKey: fixtureValue",
     "X-Api-Key: first --password\nsecond", "Authorization: Bearer first X-Api-Key:\nsecond",
     "--access-\ntoken fixtureValue", "--cookie a=one; b=two",
     "-p fixtureValue", "-p=fixtureValue", "--password\n 'two words'", "--auth Bearer fixtureValue",
@@ -177,7 +179,7 @@ test("startup diagnostics mask credentials before whitespace folding, including 
       [`${key} = 'two words'`, `"${key}": "two words"`]),
     "Bearer fixtureValue", "Basic\n fixtureValue", "credential: Bearer fixtureValue",
     ...["Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Auth-Token",
-      "X-Access-Token"].map(name => `${name} :\r\n  fixtureValue`),
+      "X-Access-Token"].flatMap(name => [`${name} :\r\n  fixtureValue`, `${name}: \r\n\r\nfixtureValue`]),
     ...["Bearer", "Basic", "Token", "Digest"].map(scheme => `Authorization:\n ${scheme}\nfixtureValue`),
     'Proxy-Authorization: Digest username="one", response="two"', "Cookie:\n a=one; b=two",
     '--header "Authorization: Bearer fixtureValue"', "--header='Cookie: a=one; b=two'",
@@ -196,10 +198,34 @@ test("startup diagnostics mask credentials before whitespace folding, including 
   }
 });
 
+test("structured failures mask credentials before creating a summary and full report", () => {
+  const detail = "details ".repeat(1000);
+  const message = "Not logged in · Please run /login\n--password fixtureFlag\n" + detail +
+    "\nCookie:\nsession=fixtureSession;\nsecond=fixtureCookie\nCheck configuration.";
+  for (const [kind, event] of [
+    ["codex", { type: "turn.failed", error: { message } }],
+    ["claude_code", { type: "result", subtype: "success", is_error: true, result: message }],
+    ["claude_code", { type: "result", is_error: true, errors: message.split("\n") }],
+  ]) {
+    let outcome;
+    const decoder = outputDecoder(kind, undefined, { session() { assert.fail(); }, result(value) { outcome = value; } });
+    decoder.push(JSON.stringify(event));
+    decoder.end();
+    assert.equal(outcome.status, "failed");
+    assert.equal(outcome.fullReport, "Not logged in · Please run /login\n[redacted]\n" + detail +
+      "\n[redacted]\nCheck configuration.");
+    assert.match(outcome.summary, /^Not logged in · Please run \/login\n\[redacted\]\n/);
+    assert.ok(outcome.summary.endsWith("\n[redacted]\nCheck configuration."));
+    assert.doesNotMatch(outcome.summary, /fixture/);
+  }
+});
+
 const maskedStartup = "Startup failed: " + "[redacted] ".repeat(5) +
   "https://[redacted]@example.com/repo http://[redacted]@example.com " + "[redacted] ".repeat(4) + "Check configuration.";
 
 for (const [prompt, message, kind = "claude_code"] of [
+  ...["split stderr", "split stdout"].map(prompt => [prompt,
+    "Not logged in · Please run /login [redacted] [redacted] [redacted] Error: sandbox required but unavailable: socat not installed"]),
   ["credentials stderr", maskedStartup],
   ["credentials stdout", maskedStartup],
   ["credentials stdout", maskedStartup, "codex"],

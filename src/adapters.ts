@@ -48,13 +48,17 @@ const maxDiagnostic = 1_200;
 const secretFlag = /(?<![\w-])(?:--(?:pass(?:word|wd)?|(?:access-|refresh-|auth-)?token|api-?key|secret|client-secret|private-key|auth|bearer|cookie)(?:\s*=\s*|\s+)|-p(?:\s*=\s*|\s+(?![-\s])))/;
 const secretField = /["']?\b\w*(?:password|passwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key|bearer|cookie|credential|authorization)["']?\s*[:=]\s*/;
 const headerName = /(?:proxy\s*-\s*)?authorization|(?:set\s*-\s*)?cookie|x\s*-\s*(?:api\s*-\s*key|(?:auth|access)\s*-\s*token)/;
+// Whitespace after the colon includes blank lines up to the first value, even without indentation.
 const header = String.raw`(?:(?:--header|-H)(?:\s*=\s*|\s+))?["']?\b(?:${headerName.source})["']?\s*:\s*`;
 const scheme = /(?:bearer|basic|token|digest)\s+/;
 const credentialPrefix = new RegExp(
-  String.raw`(?:${header}|${secretFlag.source}|${secretField.source})(?:${scheme.source})?|\b(?:bearer|basic)\s+`,
+  String.raw`(?:(?<header>${header})|${secretFlag.source}|${secretField.source})(?:${scheme.source})?|\b(?:bearer|basic)\s+`,
   "giu",
 );
 const secretValue = /^(?:"(?:[^"\\]|\\[\s\S])*"?|'(?:[^'\\]|\\[\s\S])*'?|(?:\\[^\r\n]|[^\s\\])+)/u;
+const headerValue = /^[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/u;
+// A wrapped cookie can also continue with an unindented name=value pair.
+const cookieValue = /^[^\r\n]*(?:\r?\n(?:[ \t]+|(?=[^\s=;:,]+[ \t]*=))[^\r\n]*)*/u;
 
 // Match each prefix before consuming values, so one header cannot swallow the next split flag or header.
 function redactFields(text: string) {
@@ -63,11 +67,14 @@ function redactFields(text: string) {
   for (const match of text.matchAll(credentialPrefix)) {
     const start = match.index + match[0].length;
     const rest = text.slice(start);
-    // A header or cookie can contain several values and indented continuation lines.
-    const compound = /:|cookie|digest/iu.test(match[0]) && !/^["']/u.test(rest);
-    const value = compound ? /^[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/u.exec(rest) : secretValue.exec(rest);
+    const quoted = /^["']/u.test(rest);
+    const cookie = /cookie/iu.test(match[0]);
+    const compound = cookie || match.groups?.header || /digest/iu.test(match[0]) || (!quoted && match[0].includes(":"));
+    // A quoted value can span more lines than the header, or end before the last cookie pair.
+    const fieldLength = quoted || !compound ? secretValue.exec(rest)?.[0].length ?? 0 : 0;
+    const headerLength = compound ? (cookie ? cookieValue : headerValue).exec(rest)![0].length : 0;
     if (match.index >= offset) result += text.slice(offset, match.index) + "[redacted]";
-    offset = Math.max(offset, start + (value?.[0].length ?? 0));
+    offset = Math.max(offset, start + Math.max(fieldLength, headerLength));
   }
   return result + text.slice(offset);
 }
@@ -84,6 +91,15 @@ export function redactDiagnostic(text: string) {
     .replace(knownToken, "[redacted]")
     // Retain the fallback for opaque values and shorter keys.
     .replace(/\bsk-\S+|[A-Za-z0-9_+-]{32,}/gu, "[redacted]");
+}
+
+export function redactFailure<T extends Outcome>(outcome: T): T {
+  if (outcome.status !== "failed") return outcome;
+  return {
+    ...outcome,
+    ...(outcome.summary && { summary: redactDiagnostic(outcome.summary) }),
+    ...(outcome.fullReport && { fullReport: redactDiagnostic(outcome.fullReport) }),
+  };
 }
 
 /** Plain-text CLI diagnostic from stderr or non-JSON stdout when a CLI exits without a structured result. */
@@ -271,7 +287,7 @@ export function reportText(text: string): Pick<Report, "summary" | "fullReport">
 
 function ended(status: "idle" | "failed", text: string): Outcome {
   const prUrl = status === "idle" ? text.match(prPattern)?.[0] : undefined;
-  return { status: prUrl ? "pr_opened" : status, ...reportText(text), prUrl };
+  return { status: prUrl ? "pr_opened" : status, ...reportText(status === "failed" ? redactDiagnostic(text) : text), prUrl };
 }
 
 export function success(text: string | undefined) {

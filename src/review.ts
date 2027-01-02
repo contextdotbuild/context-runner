@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, realpathSync
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { z } from "zod";
-import { redactDiagnostic } from "./adapters.js";
+import { redactContent } from "./diagnostics.js";
 import { localText, ruleText } from "./craft.js";
 import { git } from "./depth.js";
 import { RunnerError } from "./errors.js";
@@ -112,7 +112,7 @@ async function lens(tool: ReturnType<typeof provider>, code: boolean, prompt: st
     const raw = result.fullReport ?? result.summary ?? "";
     const report = verdict.parse(JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, "")));
     return { lens: code ? "code" : "use-test", ...result.receipt, walked: report.walked,
-      findings: report.findings.map(f => ({ severity: f.severity, issue: redactDiagnostic(f.issue), artifact: redactDiagnostic(f.artifact) })) };
+      findings: report.findings.map(f => ({ severity: f.severity, issue: redactContent(f.issue), artifact: redactContent(f.artifact) })) };
   } catch (error) {
     if (error instanceof RunnerError) throw error;
     throw new RunnerError("Could not complete " + (code ? "code" : "use-test") + " review with " + tool.name +

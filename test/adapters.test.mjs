@@ -1,3 +1,4 @@
+import { checkMasked, diagnostics, failureEvent, installFailure, messageFor } from "./failure-cases.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -276,4 +277,81 @@ test("a mismatched native ID fails closed and missing binaries report a clear er
     fullAccess: false, path: shim.path, signal: AbortSignal.timeout(3000),
     sessionId: id, prompt: "wrong session", session() { assert.fail(); }, result() { assert.fail(); },
   }), /expected session/);
+});
+
+for (const kind of ["codex", "claude_code"]) {
+  test(kind + " sanitizes every structured failure field before report cuts", () => {
+    for (const sample of diagnostics) {
+      const message = messageFor(sample, true);
+      const fallback = kind === "codex" ? { type: "turn.failed" } : { type: "result", is_error: true, result: message };
+      for (const event of [failureEvent(kind, message), fallback]) {
+        let result;
+        const decoder = outputDecoder(kind, undefined, { session() { assert.fail(); }, result(value) { result = value; } });
+        if (kind === "codex") decoder.push(JSON.stringify({ type: "error", message }) + "\n");
+        decoder.push(JSON.stringify(event));
+        const end = decoder.end();
+        assert.equal(result.status, "failed");
+        assert.equal(result.resumable, false);
+        checkMasked(result.summary);
+        checkMasked(result.fullReport);
+        assert.doesNotMatch(JSON.stringify({ result, end }), /FixtureMarker/i);
+      }
+    }
+  });
+
+  for (const stream of ["stderr", "stdout"]) {
+    test(kind + " masks continued and colored credentials in RunnerError from " + stream, async t => {
+      const root = await temporary(t);
+      const { folder, path } = await binaries(root);
+      const binary = await installFailure(folder, kind, stream, messageFor(diagnostics.join("\n")));
+      await assert.rejects(runTurn({
+        kind, binary, path, cwd: root, stateRoot: root, spool: join(root, "spool"),
+        prompt: "check", fullAccess: false, signal: AbortSignal.timeout(15000), session() {}, result() { assert.fail(); },
+      }), error => {
+        assert.ok(error instanceof RunnerError);
+        checkMasked(error.message);
+        assert.doesNotMatch(error.stack, /FixtureMarker/i);
+        return true;
+      });
+    });
+  }
+}
+
+test("a credential spanning the summary cut is masked before either end is selected", () => {
+  const message = messageFor("--password \\\n \"" + "word ".repeat(2000) + "FixtureMarker\"");
+  for (const kind of ["codex", "claude_code"]) {
+    let outcome;
+    const decoder = outputDecoder(kind, undefined, { session() {}, result(value) { outcome = value; } });
+    decoder.push(JSON.stringify(failureEvent(kind, message)));
+    decoder.end();
+    assert.equal(outcome.summary, messageFor("[redacted]"));
+    assert.equal(outcome.fullReport, undefined);
+  }
+});
+
+test("fallback diagnostics suppress raw records and never keep a partial oversized line", () => {
+  function decode(kind, text) {
+    const decoder = outputDecoder(kind, undefined, { session() { assert.fail(); }, result() { assert.fail(); } });
+    decoder.push(text);
+    return decoder.end().failure;
+  }
+  assert.equal(new RunnerError("Request timed out [30ms] after [2m]").message, "Request timed out [30ms] after [2m]");
+  const raw = JSON.stringify({ token: "FixtureMarker", detail: "metadata" });
+  assert.equal(decode("codex", JSON.stringify({ type: "error", message: raw })), undefined);
+  assert.equal(decode("claude_code", "Work directory C:\\project\\\n" + raw), undefined);
+  assert.equal(decode("claude_code", JSON.stringify(Array(3000).fill(1), null, 2)), undefined);
+  for (const kind of ["codex", "claude_code"]) {
+    assert.equal(decode(kind, "Please run /login\n" + "a ".repeat(5000) + "FixtureMarker\nignored"), "Please run /login");
+  }
+});
+
+test("masking a line of repeated placeholders keeps the next recovery sentence", () => {
+  const repeated = "[redacted] ".repeat(8000);
+  const login = "Not logged in · Please run /login";
+  const error = new RunnerError(repeated + "Authorization: Bearer FixtureMarker-\n" + login);
+  assert.equal(error.message, repeated + "[redacted]\n" + login);
+  const legacy = "[redacted] hidden [redacted]'[0m " + login + " [redacted] extra'[0m";
+  assert.equal(new RunnerError(legacy).message, "[redacted] " + login + " [redacted]");
+  const lines = "[redacted] \u2028".repeat(8000);
+  assert.equal(new RunnerError(lines).message, lines);
 });

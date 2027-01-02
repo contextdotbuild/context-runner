@@ -1,7 +1,8 @@
 import { authorityOf, type Authority } from "./authority.js";
 import { SessionStore } from "./session-store.js";
 import { chmodSync } from "node:fs";
-import { redactDiagnostic, redactFailure } from "./adapters.js";
+import { redactFailure } from "./adapters.js";
+import { redactContent } from "./diagnostics.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { BuildDepth, ExecutionMode } from "./profile.js";
@@ -182,10 +183,13 @@ export class Journal extends SessionStore {
       WHERE laneId = ?`).get(id) as Lane | undefined;
   }
 
+  latestExecution(sessionId: string) {
+    return this.db.prepare(`SELECT buildDepth, status, outboxId FROM lanes JOIN claims ON spoolId = laneId
+      WHERE sessionId = ? ORDER BY startedAt DESC, lanes.rowid DESC LIMIT 1`).get(sessionId);
+  }
+
   sessionDepth(sessionId: string) {
-    const lane = this.db.prepare(`SELECT buildDepth FROM lanes JOIN claims ON spoolId = laneId
-      WHERE sessionId = ? ORDER BY startedAt DESC LIMIT 1`).get(sessionId);
-    return lane?.buildDepth as BuildDepth | undefined;
+    return this.latestExecution(sessionId)?.buildDepth as BuildDepth | undefined;
   }
 
   heartbeat(id: string) {
@@ -235,7 +239,7 @@ export class Journal extends SessionStore {
         .run(status, Date.now(), claim.spoolId);
       if (sessionId && state) {
         this.db.prepare("UPDATE sessions SET state = ?, updatedAt = ? WHERE id = ?")
-          .run(state, Date.now(), sessionId);
+          .run(outcome?.resumable === false ? "blocked" : state, Date.now(), sessionId);
       }
       if (outcome) this.enqueue(claim, sessionId, outcome);
     });
@@ -251,7 +255,7 @@ export class Journal extends SessionStore {
     outcome = redactFailure(outcome);
     if (outcome.receipt) this.set("execution",claim.spoolId,outcome.receipt);
     if (sessionId && this.session(sessionId)?.targetId === claim.targetId) {
-      this.event(sessionId,{ ...outcome,summary: outcome.summary && redactDiagnostic(outcome.summary) });
+      this.event(sessionId,{ ...outcome,summary: outcome.summary && redactContent(outcome.summary) });
     }
     const report: Report = {
       contractVersion: version, reportId: randomUUID(), taskId: claim.taskId || undefined, outboxId: claim.outboxId,
@@ -270,6 +274,28 @@ export class Journal extends SessionStore {
       seq: number; targetId: string; payload: string;
     }[];
     return rows.map(({ seq, targetId, payload }) => ({ seq, targetId, report: JSON.parse(payload) as Report }));
+  }
+
+  // A detached worker from an older version may still finish a turn after upgrade.
+  pendingReports() {
+    const rows = this.reports();
+    for (const row of rows) {
+      const { report, seq } = row;
+      if (report.status !== "failed" || report.resumable !== undefined) continue;
+      const id = report.externalThreadId;
+      this.transaction(() => {
+        const latest = id && this.latestExecution(id);
+        const matches = latest && latest.status === "failed" && latest.outboxId === report.outboxId;
+        // Recovered CLI output has no receipt. Refusals before execution must not block a session.
+        if (report.receipt ? report.receipt.actualAdapter !== "cli" : !matches) return;
+        row.report = redactFailure({ ...report, resumable: false });
+        this.db.prepare("UPDATE reports SET payload = ? WHERE seq = ?").run(JSON.stringify(row.report), seq);
+        if (id && matches) {
+          this.db.prepare("UPDATE sessions SET state = 'blocked' WHERE id = ? AND state = 'idle'").run(id);
+        }
+      });
+    }
+    return rows;
   }
 
   clear(seq: number) { this.db.prepare("DELETE FROM reports WHERE seq = ?").run(seq); }

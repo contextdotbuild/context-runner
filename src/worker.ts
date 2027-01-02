@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { probeToolkit } from "./toolkit.js";
-import { redactDiagnostic } from "./adapters.js";
+import { redactContent, redactDiagnostic } from "./diagnostics.js";
 import { Journal, lock } from "./journal.js";
 import type { Job } from "./lane.js";
 import { RunnerError } from "./protocol.js";
@@ -150,6 +150,7 @@ async function work({
             options: options.startOptions,
             readOnly: !!options.readOnly,
             output: "",
+            outputKind: "content",
           });
           journal.set("checkpoint", session, cp);
         },
@@ -170,21 +171,24 @@ async function work({
           });
         },
         output: (value) => {
-          if (session) journal.patch(session, { output: redactDiagnostic(value).slice(-32000) });
+          if (session) journal.patch(session, { output: redactContent(value).slice(-32000), outputKind: "content" });
         },
       });
       check();
       if (cancelling) throw new RunnerError("Stopped.");
       controller.signal.throwIfAborted();
       if (session) {
+        const diagnostic = result.status === "failed";
+        const redact = diagnostic ? redactDiagnostic : redactContent;
         journal.patch(session, {
           receipt: result.receipt,
-          output: redactDiagnostic(result.fullReport ?? result.summary ?? "").slice(-32000),
+          outputKind: diagnostic ? "diagnostic" : "content",
+          output: redact(result.fullReport ?? result.summary ?? "").slice(-32000),
         });
         const current = journal.get("checkpoint", session) ?? cp;
         if (result.status !== "failed") current.completedOperations = [...current.completedOperations, claim.operation].slice(-64);
         if (result.status !== "failed" && result.summary)
-          current.completed = [...current.completed, redactDiagnostic(result.summary).slice(0, 2000)].slice(-8);
+          current.completed = [...current.completed, redactContent(result.summary).slice(0, 2000)].slice(-8);
         journal.set("checkpoint", session, current);
       }
       journal.finish(claim, session, { ...result, turnId }, session ? "idle" : undefined);
@@ -204,7 +208,7 @@ async function work({
           ? undefined
           : {
               status: reason === "shutdown" && session ? "cancelled" : "failed",
-              ...(session ? { resumable: false } : {}),
+              resumable: false,
               summary,
             },
         session ? (resume ? "idle" : "blocked") : undefined,

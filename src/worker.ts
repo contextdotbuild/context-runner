@@ -150,6 +150,7 @@ async function work({
             options: options.startOptions,
             readOnly: !!options.readOnly,
             output: "",
+            outputKind: "content",
           });
           journal.set("checkpoint", session, cp);
         },
@@ -170,16 +171,18 @@ async function work({
           });
         },
         output: (value) => {
-          if (session) journal.patch(session, { output: redactContent(value).slice(-32000) });
+          if (session) journal.patch(session, { output: redactContent(value).slice(-32000), outputKind: "content" });
         },
       });
       check();
       if (cancelling) throw new RunnerError("Stopped.");
       controller.signal.throwIfAborted();
       if (session) {
-        const redact = result.status === "failed" ? redactDiagnostic : redactContent;
+        const diagnostic = result.status === "failed";
+        const redact = diagnostic ? redactDiagnostic : redactContent;
         journal.patch(session, {
           receipt: result.receipt,
+          outputKind: diagnostic ? "diagnostic" : "content",
           output: redact(result.fullReport ?? result.summary ?? "").slice(-32000),
         });
         const current = journal.get("checkpoint", session) ?? cp;

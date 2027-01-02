@@ -515,7 +515,10 @@ for (const kind of ["codex", "claude_code"]) {
         const id = report.externalThreadId;
         assert.equal(journal.session(id).state, "blocked");
         assert.doesNotMatch(JSON.stringify([journal.timeline(id), journal.thread(id)]), /FixtureMarker/i);
-        if (stream === "structured") checkMasked(journal.thread(id).output);
+        if (stream === "structured") {
+          assert.equal(journal.thread(id).outputKind, "diagnostic");
+          checkMasked(journal.thread(id).output);
+        }
       }
 
       state.blockedReports = report.reportId;
@@ -556,12 +559,13 @@ test("recovered failures and legacy session reads mask credentials before return
   try {
     db.prepare("UPDATE timeline SET summary = ? WHERE session = ?").run(legacy, id);
   } finally { db.close(); }
+  journal.progress(claim, id, { status: "idle", archived: true });
   const { result } = await liveRead({
     kind: "inspect", requestId: "read", externalThreadId: id, sections: ["timeline", "output", "outline"],
   }, journal, new Map([[target.id, target]]), paths.worktrees, signal());
   checkMasked(result.output.text);
-  checkMasked(result.timeline.items.at(-1).summary);
-  checkMasked(result.outline.at(-1).summary);
+  checkMasked(result.timeline.items.at(-2).summary);
+  checkMasked(result.outline.at(-2).summary);
 });
 
 test("successful session output and timeline keep shell commands on their original lines", async t => {
@@ -570,7 +574,7 @@ test("successful session output and timeline keep shell commands on their origin
   const id = randomUUID();
   const summary = "first \\\n  second\nthird-\nfourth\n" + "a".repeat(18) + "\\\n" + "b".repeat(18);
   journal.attach(claim, id, target.path, "Test", false);
-  journal.patch(id, { output: summary });
+  journal.patch(id, { output: summary, outputKind: "content" });
   journal.finish(claim, id, { status: "idle", summary }, "idle");
   const { result } = await liveRead({
     kind: "inspect", requestId: "read", externalThreadId: id, sections: ["timeline", "output", "outline"],

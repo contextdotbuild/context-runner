@@ -40,7 +40,7 @@ const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_p
 export function stripDiagnosticControls(text: string) {
   return stripVTControlCharacters(text)
     // Old queued summaries may already have lost the ESC byte of a color sequence.
-    .replace(/\[[0-9;:]+m/gu, "")
+    .replace(/\[[0-9;:]+m(?!s?\])/gu, "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "")
     .replace(/\r\n?/gu, "\n");
 }

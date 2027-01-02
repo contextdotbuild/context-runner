@@ -85,17 +85,15 @@ export async function liveRead(
           reasoningLevel: t.options?.reasoningLevel,
         },
       };
-      const showOutput = sections.has("output") || sections.has("summary");
-      const events = showOutput || sections.has("timeline") || sections.has("outline") ? journal.timeline(s.id) : [];
-      if (showOutput) {
+      if (sections.has("output") || sections.has("summary")) {
+        // Old output has no classification. Later control events can change the timeline without replacing it.
         const output = t.output ?? "";
-        const last = events.findLast(e => e.status === "idle" || e.status === "pr_opened" || e.status === "failed");
-        const redact = last && last.status !== "failed" ? redactContent : redactDiagnostic;
+        const redact = t.outputKind === "content" ? redactContent : redactDiagnostic;
         result.output = { text: redact(output), truncated: output.length === 32000 };
       }
       if (sections.has("timeline") || sections.has("outline")) {
         // Older workers could persist partially normalized failures.
-        const timeline = events.map(e => ({
+        const timeline = journal.timeline(s.id).map(e => ({
           seq: e.seq, status: e.status, at: e.at,
           summary: e.status === "failed" && typeof e.summary === "string" ? redactDiagnostic(e.summary) : e.summary,
         }));

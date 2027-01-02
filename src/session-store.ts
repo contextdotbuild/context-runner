@@ -22,6 +22,7 @@ export type ThreadState = {
   options?: StartOptions;
   interaction?: Interaction;
   output?: string;
+  outputKind?: "content" | "diagnostic";
   receipt?: ExecutionReceipt;
   readOnly?: boolean;
 };

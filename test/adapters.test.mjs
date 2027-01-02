@@ -335,6 +335,7 @@ test("fallback diagnostics suppress raw records and never keep a partial oversiz
     decoder.push(text);
     return decoder.end().failure;
   }
+  assert.equal(new RunnerError("Request timed out [30ms] after [2m]").message, "Request timed out [30ms] after [2m]");
   const raw = JSON.stringify({ token: "FixtureMarker", detail: "metadata" });
   assert.equal(decode("codex", JSON.stringify({ type: "error", message: raw })), undefined);
   assert.equal(decode("claude_code", "Work directory C:\\project\\\n" + raw), undefined);

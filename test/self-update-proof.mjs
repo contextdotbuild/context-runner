@@ -1,7 +1,7 @@
 // The proof that a connected runner installs a newer release by itself, on real launchd and systemd. CI runs it on
 // Linux on our own runner, never on a person's computer: connect from PROOF_FROM against a stand-in Context, make the update
 // check due, and check that the background service moves to the newest release tag on the same connection.
-//   PROOF_FROM=github:contextdotbuild/context-runner#v0.3.0 node --test test/self-update-proof.mjs
+//   PROOF_FROM=github:contextdotbuild/factory#v0.3.0 node --test test/self-update-proof.mjs
 //   PROOF_FROM=head:0.3.0 node --test test/self-update-proof.mjs   (this checkout's code, labelled as an older version)
 import assert from "node:assert/strict";
 import { copyRuntime } from "../dist/runtime.js";
@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { binaries, exec, mock, until } from "./helpers.mjs";
 
 const from = process.env.PROOF_FROM;
-const repository = "https://github.com/contextdotbuild/context-runner.git";
+const repository = "https://github.com/contextdotbuild/factory.git";
 const fromVersion = /(?:#v|^head:)(\d+\.\d+\.\d+)$/.exec(from ?? "")?.[1];
 const fromHead = from?.startsWith("head:");
 
@@ -31,6 +31,7 @@ async function newestTag() {
 async function labelled(version) {
   const folder = await mkdtemp(join(tmpdir(), "context-runner-head-"));
   await cp(new URL("../dist", import.meta.url), join(folder, "dist"), { recursive: true });
+  await cp(new URL("../craft", import.meta.url), join(folder, "craft"), { recursive: true });
   await copyRuntime(folder);
   await writeFile(join(folder, "package.json"), JSON.stringify({ type: "module", version }));
   return join(folder, "dist", "cli.js");
@@ -66,10 +67,10 @@ test("a connected runner installs the newest release tag by itself and keeps its
   let env = process.env;
   t.after(async () => {
     // The newest release disconnects: it waits for launchd to finish taking the service down.
-    await npx(`github:contextdotbuild/context-runner#v${newest}`, ["disconnect"], env, tmpdir()).catch(error => t.diagnostic(String(error)));
+    await npx(`github:contextdotbuild/factory#v${newest}`, ["disconnect"], env, tmpdir()).catch(error => t.diagnostic(String(error)));
     await rm(root, { recursive: true, force: true });
   });
-  const project = join(root, "Code", "work", "accrue-mobile");
+  const project = join(root, "Code", "work", "sample-mobile");
   await mkdir(project, { recursive: true });
   await exec("git", ["-C", project, "init", "-q", "-b", "main"]);
   await exec("git", ["-C", project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-q", "--allow-empty", "-m", "fixture"]);

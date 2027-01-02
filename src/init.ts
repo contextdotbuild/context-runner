@@ -1,3 +1,4 @@
+import { localText, replaceText } from "./craft.js";
 import { constants, closeSync, fstatSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { depths } from "./profile.js";
@@ -51,6 +52,10 @@ function addVerification() {
 
 export function initProject() {
   const addedVerification = addVerification();
+  create("factory.json", JSON.stringify({ criticalPaths: [] }, null, 2) + "\n");
+  const ignore = localText(".gitignore") ?? "";
+  if (!ignore.split(/\r?\n/).includes(".factory/"))
+    replaceText(".gitignore", ignore + (ignore && !ignore.endsWith("\n") ? "\n" : "") + ".factory/\n");
   const addedExpectations = create("EXPECTATIONS.md", expectations);
   return { addedVerification, addedExpectations, verify: "npm run verify:task", review: depths.verified_build };
 }

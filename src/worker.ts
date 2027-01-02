@@ -10,7 +10,7 @@ import { statePaths } from "./state.js";
 import { authorityOf, checkAuthority } from "./authority.js";
 import { checkpoint, reloadCheckpoint, type Checkpoint } from "./checkpoint.js";
 import { legacy } from "./harness.js";
-import { digest, materializeInstructions, readBundle } from "./instructions.js";
+import { digest, materializeInstructions, readBundle, repositoryTokens } from "./instructions.js";
 import { familyOf, type FactorySession } from "./session.js";
 import { AcpAdapter } from "./session-acp.js";
 import { CliAdapter } from "./session-cli.js";
@@ -105,7 +105,9 @@ async function work({
       const material: { instructionDigest?: string; instructionEnv?: NodeJS.ProcessEnv; systemPrompt?: string } = instructions
         ? await materializeInstructions(
             join(options.stateRoot, "instructions", claim.taskId ? digest(claim.taskId) : id),
-            await readBundle(instructions.bundle, instructions.trustFile, journal, claim.softwareTargetId ?? claim.targetId),
+            await readBundle(instructions.bundle, instructions.trustFile, journal, {
+              ...instructions.context, userId: claim.softwareGrantUserId!, softwareTargetId: claim.softwareTargetId!,
+            }, await repositoryTokens(options.cwd)),
             harness,
           )
         : {};

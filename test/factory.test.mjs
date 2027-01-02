@@ -43,9 +43,9 @@ test("depth limits and verification use actual family receipts, never aliases", 
   assert.equal(verifyBuild("quick_change", { ...quick, renders: 0 }), false);
   assert.equal(verifyBuild("quick_change", { ...quick, typecheck: false }), false);
   const verification = (depth, reviews, repairWaves) => verifyBuild(depth, {
-    build: true, expectations: true, tests: true, rounds: [reviews], repairWaves,
+    build: true, typecheck: true, renders: 1, expectations: true, tests: true, rounds: [reviews], repairWaves,
   });
-  assert.deepEqual(depths.verified_build.checks, ["EXPECTATIONS.md", "build", "tests", "cross_family_review"]);
+  assert.deepEqual(depths.verified_build.checks, ["build", "typecheck", "render", "EXPECTATIONS.md", "tests", "cross_family_review"]);
   assert.equal(depths.verified_build.verificationRounds, 1);
   const a = { alias: "default", actualModel: "a1", actualFamily: "one", passed: true };
   const b = { alias: "other", actualModel: "b2", actualFamily: "two", passed: true };

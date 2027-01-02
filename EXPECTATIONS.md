@@ -31,7 +31,9 @@ Live requests go through the Team Server Auth Gate and the configured Context Ap
 
 ## Standalone factory
 A developer starts in a local checkout with no connection or saved credentials.
-Initialize the project, run its checks and review against the same written expectations.
+1. Initialize a checkout twice. Existing scripts, notes and project settings survive.
+2. Inspect the proposed depth and run checks. A small edit stays quick and a permission increase stays critical.
+3. Review with local tools. Only the code reviewer can see the checkout. A single family is clearly labelled.
 Like npm init, preserve existing work. Like other stdio tools, reserve stdout for protocol messages.
 Compare the same blind holdout across mixes, including the cost of rejected attempts.
 Generate an Expo project for iPhone and Android. Keep sign-in behind the team gate.

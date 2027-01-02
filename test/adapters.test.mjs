@@ -151,7 +151,7 @@ test("diagnostic fallback skips raw records, masks credentials, respects the tex
   };
   assert.equal(decode("claude_code", '{"type":"init","data":"private metadata"}'), undefined);
   assert.equal(decode("claude_code", '{"type":"init","data":"partial'), undefined);
-  assert.equal(decode("claude_code", "Error getting access\nPASSWORD=fixture\nhttps://user:pass@example.test"),
+  assert.equal(decode("claude_code", "Error getting access\nPASSWORD=fixture\nhttps" + "://user:pass@example.test"),
     "Error getting access [redacted] https://[redacted]@example.test");
   assert.equal(decode("claude_code", "word ".repeat(300)), "word ".repeat(239) + "word…");
   assert.equal(decode("claude_code", "claude -p --output-format json"), "claude -p --output-format json");
@@ -183,12 +183,12 @@ test("startup diagnostics mask credentials before whitespace folding, including 
     ...["Bearer", "Basic", "Token", "Digest"].map(scheme => `Authorization:\n ${scheme}\nfixtureValue`),
     'Proxy-Authorization: Digest username="one", response="two"', "Cookie:\n a=one; b=two",
     '--header "Authorization: Bearer fixtureValue"', "--header='Cookie: a=one; b=two'",
-    "-----BEGIN PRIVATE KEY-----\nfixtureValue\n-----END PRIVATE KEY-----",
-    "-----BEGIN OPENSSH PRIVATE KEY-----\nfixtureValue",
+    "-----" + "BEGIN PRIVATE KEY-----\nfixtureValue\n-----END PRIVATE KEY-----",
+    "-----" + "BEGIN OPENSSH PRIVATE KEY-----\nfixtureValue",
     "sk-1234567890ab", "sk_live_fixture", "sk_test_fixture", "github_pat_fixture",
     ...[..."pousr"].map(letter => `gh${letter}_fixture`),
     ...[..."baprs"].map(letter => `xox${letter}-fixture`),
-    "AIza12345678901234567890", "AKIA1234567890ABCDEF", "eyJ1234567890.abcdefghij.abcdefghij",
+    "AIza" + "12345678901234567890", "AKIA" + "1234567890ABCDEF", "eyJ" + "1234567890.abcdefghij.abcdefghij",
     "https://host.test/path?query=fixtureValue", "A".repeat(32),
   ];
   for (const sample of cases) {

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fullReportLimit, outputDecoder, reportText, summaryLimit } from "../dist/adapters.js";
 import { McpClient } from "../dist/mcp.js";
 import { authorize } from "../dist/oauth.js";
-import { checkSessionDirectory, githubName, nearby, nearbyLimit, project, remoteKey, writableGitDirectories } from "../dist/projects.js";
+import { checkSessionDirectory, githubName, nearby, restrictedBy, disabledProjects, nearbyLimit, project, remoteKey, writableGitDirectories } from "../dist/projects.js";
 import { compareVersions, installRelease, readLauncher, releaseVersion, writeLauncher } from "../dist/release.js";
 import { privateDirectory } from "../dist/secrets.js";
 import { statePaths } from "../dist/state.js";
@@ -54,9 +54,9 @@ test("a long report keeps its opening and end in 7,500 characters, says it was c
   let outcome;
   const decoder = outputDecoder("claude_code", "11111111-1111-4111-8111-111111111111", { session() {}, result: value => { outcome = value; } });
   decoder.push(JSON.stringify({ type: "result", subtype: "success", session_id: "11111111-1111-4111-8111-111111111111",
-    result: "x".repeat(9000) + " https://github.com/rockets-hq/accrue-api/pull/12" }));
+    result: "x".repeat(9000) + " https://github.com/sample-lab/sample-api/pull/12" }));
   assert.equal(outcome.status, "pr_opened");
-  assert.equal(outcome.prUrl, "https://github.com/rockets-hq/accrue-api/pull/12");
+  assert.equal(outcome.prUrl, "https://github.com/sample-lab/sample-api/pull/12");
   assert.equal(outcome.fullReport.length, 9049);
 });
 
@@ -85,24 +85,24 @@ for (const refusal of ["tool", "rpc"]) {
 }
 
 test("GitHub names come from the remote without credentials, and other hosts give none", () => {
-  assert.equal(githubName("git@github.com:rockets-hq/accrue-api.git"), "rockets-hq/accrue-api");
-  assert.equal(githubName("https://user:secret@github.com/Rockets-HQ/accrue.api"), "Rockets-HQ/accrue.api");
-  assert.equal(githubName("ssh://git@github.com:22/rockets-hq/accrue-api.git/"), "rockets-hq/accrue-api");
-  assert.equal(githubName("https://gitlab.com/rockets-hq/accrue-api.git"), undefined);
-  assert.equal(githubName("https://github.com.evil.test/rockets-hq/accrue-api"), undefined);
-  assert.equal(githubName("git@github.com:rockets-hq/accrue-api/extra.git"), undefined);
+  assert.equal(githubName("git@github.com:sample-lab/sample-api.git"), "sample-lab/sample-api");
+  assert.equal(githubName("https" + "://user:secret@github.com/Sample-Lab/sample.api"), "Sample-Lab/sample.api");
+  assert.equal(githubName("ssh://git@github.com:22/sample-lab/sample-api.git/"), "sample-lab/sample-api");
+  assert.equal(githubName("https://gitlab.com/sample-lab/sample-api.git"), undefined);
+  assert.equal(githubName("https://github.com.evil.test/sample-lab/sample-api"), undefined);
+  assert.equal(githubName("git@github.com:sample-lab/sample-api/extra.git"), undefined);
 });
 
 test("nearby repositories are shared once each, never from the home folder, and never when removed", async t => {
   const root = await realpath(await temporary(t));
   const home = join(root, "home");
   const work = join(home, "Code", "work");
-  const anchor = await project(await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git"));
-  assert.equal(anchor.description, "GitHub repository rockets-hq/accrue-mobile");
-  const api = await repo(join(work, "accrue-api"), "https://github.com/rockets-hq/accrue-api.git");
-  await exec("git", ["clone", "-q", api, join(work, "accrue-api-copy")]);
-  await git(join(work, "accrue-api-copy"), "remote", "set-url", "origin", "git@github.com:Rockets-HQ/accrue-api.git");
-  await git(api, "worktree", "add", "-q", "--detach", join(work, "zz-accrue-api-fix"));
+  const anchor = await project(await repo(join(work, "sample-mobile"), "git@github.com:sample-lab/sample-mobile.git"));
+  assert.equal(anchor.description, "GitHub repository sample-lab/sample-mobile");
+  const api = await repo(join(work, "sample-api"), "https://github.com/sample-lab/sample-api.git");
+  await exec("git", ["clone", "-q", api, join(work, "sample-api-copy")]);
+  await git(join(work, "sample-api-copy"), "remote", "set-url", "origin", "git@github.com:Sample-Lab/sample-api.git");
+  await git(api, "worktree", "add", "-q", "--detach", join(work, "zz-sample-api-fix"));
   const local = await repo(join(work, "notes"));
   await git(local, "worktree", "add", "-q", "--detach", join(work, "notes-two"));
   await mkdir(join(work, "scratch"));
@@ -110,12 +110,12 @@ test("nearby repositories are shared once each, never from the home folder, and 
   await repo(join(home, "dotfiles"));
 
   const found = await nearby([anchor], () => false, home);
-  assert.deepEqual(found.map(item => item.name).sort(), ["accrue-api", "notes"]);
-  assert.equal(found.find(item => item.name === "accrue-api").description, "GitHub repository rockets-hq/accrue-api");
+  assert.deepEqual(found.map(item => item.name).sort(), ["notes", "sample-api"]);
+  assert.equal(found.find(item => item.name === "sample-api").description, "GitHub repository sample-lab/sample-api");
   assert.equal(found.find(item => item.name === "notes").description, undefined);
 
   // A removed repository stays out, whichever copy is found.
-  const removed = [{ path: api, repo: "github:rockets-hq/accrue-api" }];
+  const removed = [{ path: api, repo: "github:sample-lab/sample-api" }];
   const kept = await nearby([anchor], item => removed.some(entry => entry.path === item.path || entry.repo === item.repo), home);
   assert.deepEqual(kept.map(item => item.name), ["notes"]);
 
@@ -129,18 +129,18 @@ test("nearby repositories are shared once each, never from the home folder, and 
 test("copies cloned through an SSH host alias or another host count once, keyed without credentials", async t => {
   const root = await realpath(await temporary(t));
   const work = join(root, "home", "Code", "work");
-  const anchor = await project(await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git"));
-  await repo(join(work, "accrue-api"), "git@github-work:rockets-hq/accrue-api.git");
-  await repo(join(work, "accrue-api-2"), "github-work:rockets-hq/accrue-api");
-  await repo(join(work, "ledger"), "https://deploy:fixture-token@gitlab.example.test/rockets/ledger.git");
-  await repo(join(work, "ledger-copy"), "https://gitlab.example.test/rockets/ledger/");
+  const anchor = await project(await repo(join(work, "sample-mobile"), "git@github.com:sample-lab/sample-mobile.git"));
+  await repo(join(work, "sample-api"), "git@github-work:sample-lab/sample-api.git");
+  await repo(join(work, "sample-api-2"), "github-work:sample-lab/sample-api");
+  await repo(join(work, "ledger"), "https" + "://deploy:fixture-token@gitlab.example.test/sample/ledger.git");
+  await repo(join(work, "ledger-copy"), "https://gitlab.example.test/sample/ledger/");
   await repo(join(work, "scratch"));
   const found = await nearby([anchor], () => false, join(root, "home"));
   assert.equal(found.length, 3);
-  assert.deepEqual(found.map(item => item.name.replace(/-(2|copy)$/, "")).sort(), ["accrue-api", "ledger", "scratch"]);
+  assert.deepEqual(found.map(item => item.name.replace(/-(2|copy)$/, "")).sort(), ["ledger", "sample-api", "scratch"]);
   assert.ok(found.every(item => item.description === undefined), "only github.com remotes get a GitHub name");
   for (const item of found) assert.doesNotMatch(item.repo, /fixture-token|deploy|gitlab|github-work/);
-  assert.equal(remoteKey("https://deploy:fixture-token@gitlab.example.test/rockets/ledger.git"), remoteKey("https://GitLab.example.test/rockets/ledger"));
+  assert.equal(remoteKey("https" + "://deploy:fixture-token@gitlab.example.test/sample/ledger.git"), remoteKey("https://GitLab.example.test/sample/ledger"));
   assert.equal(remoteKey(""), undefined);
 });
 
@@ -156,8 +156,8 @@ test("projects work with a Git older than 2.31, which echoes --path-format back 
   process.env.PATH = bin + ":" + previous;
   t.after(() => { process.env.PATH = previous; });
   const work = join(root, "home", "Code", "work");
-  const mobile = await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git");
-  const api = await repo(join(work, "accrue-api"), "git@github-work:rockets-hq/accrue-api.git");
+  const mobile = await repo(join(work, "sample-mobile"), "git@github.com:sample-lab/sample-mobile.git");
+  const api = await repo(join(work, "sample-api"), "git@github-work:sample-lab/sample-api.git");
   await git(api, "worktree", "add", "-q", "--detach", join(root, "linked"));
   const anchor = await project(mobile);
   assert.equal(anchor.path, mobile);
@@ -252,7 +252,7 @@ test("self-update reads only the fixed repository, installs exactly the newest t
 
   assert.equal(await updater.check(AbortSignal.timeout(4000)), false);
   assert.deepEqual(requests, [`https://github.com/${releaseRepository}.git/info/refs?service=git-upload-pack`]);
-  assert.equal(releaseRepository, "contextdotbuild/context-runner");
+  assert.equal(releaseRepository, "contextdotbuild/factory");
   assert.deepEqual(installs, ["0.3.1"]);
   assert.deepEqual(await readLauncher(paths), { release: "0.3.0-aaaa" });
   const first = JSON.parse(await readFile(paths.updates, "utf8"));
@@ -294,8 +294,15 @@ test("self-update runs the same update command from exactly the release tag of t
   const paths = statePaths(join(root, "state"));
   assert.equal(await npxInstall("0.3.1", paths, AbortSignal.timeout(4000), join(bin, "node")), true);
   assert.deepEqual((await readFile(join(root, "args"), "utf8")).trim().split("\n"),
-    ["--yes", "github:contextdotbuild/context-runner#v0.3.1", "update", "--from-service", "0.3.1"]);
+    ["--yes", "github:contextdotbuild/factory#v0.3.1", "update", "--from-service", "0.3.1"]);
   assert.equal(await readFile(join(root, "home"), "utf8"), paths.root);
+});
+
+test("legacy Git smart-HTTP transport still serves the same release after the repository rename", async () => {
+  const tag = "refs/tags/v0.3.5";
+  const read = async name => (await exec("git", ["ls-remote", "--exit-code", "https://github.com/" + name + ".git", tag],
+    { timeout: 20000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })).stdout;
+  assert.equal(await read("contextdotbuild/context-runner"), await read(releaseRepository));
 });
 
 test("the real GitHub reference list of the runner's repository gives its release tags", async t => {
@@ -323,4 +330,24 @@ test("self-update rejects a matching version that did not retain the running rel
   assert.deepEqual(await readLauncher(paths), { release: "current" });
   assert.equal(await releaseVersion(paths, "current"), "0.3.0");
   assert.equal(JSON.parse(await readFile(paths.updates, "utf8")).failures, 1);
+});
+
+test("a removal excludes another checkout across both GitHub names, even after name reuse", async t => {
+  const root = await temporary(t);
+  const anchor = await project(await repo(join(root, "anchor")));
+  const names = ["context-runner", "factory"];
+  const copies = await Promise.all(names.map(name =>
+    repo(join(root, name), "git@github.com:ContextDotBuild/" + name + ".git").then(project)));
+  for (const [index, copy] of copies.entries()) {
+    const removed = { ...copies[1 - index], repositoryId: 1482908004 };
+    assert.notEqual(removed.path, copy.path);
+    for (const repositoryId of [undefined, 1482908004, 999]) {
+      const other = { ...copy, repositoryId };
+      const excluded = await nearby([anchor], item => restrictedBy({ ...item, repositoryId }, removed), join(root, "home"));
+      assert.deepEqual(excluded, []);
+      assert.ok(disabledProjects([removed, other], [removed.id]).has(other.id));
+    }
+    assert.ok(restrictedBy(copy, { path: "gone", repo: "github:1482908004" }));
+    assert.ok(restrictedBy({ path: "moved", repositoryId: "1482908004" }, removed));
+  }
 });

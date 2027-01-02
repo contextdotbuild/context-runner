@@ -4,11 +4,11 @@ import { createHmac, generateKeyPairSync, sign } from "node:crypto";
 import { join } from "node:path";
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { digest, manifestBytes, materializeInstructions, verifyInstructions, Journal } from "../dist/factory.js";
+import { digest, manifestBytes, instructionChunks, tokenCount, readBundle, repositoryTokens, materializeInstructions, verifyInstructions, Journal } from "../dist/factory.js";
 import { privateDirectory, writeAtomic } from "../dist/secrets.js";
 import { exec, temporary } from "./helpers.mjs";
 
-const scope = { firmId: "firm", audienceId: "team", targetId: "repo" };
+const scope = { firmId: "firm", audienceId: "team", softwareTargetId: "repo", userId: "reader", role: "developer" };
 const trust = { ...scope, minimumGeneration: 2, algorithm: "hmac-sha256", key: "fixture" };
 function bundle(content = "One rule.", overrides = {}) {
   const manifest = {
@@ -16,7 +16,7 @@ function bundle(content = "One rule.", overrides = {}) {
     generation: 3,
     sources: ["page"],
     measuredBytes: Buffer.byteLength(content),
-    estimatedTokens: Math.ceil(Buffer.byteLength(content) / 4),
+    estimatedTokens: tokenCount(instructionChunks(content)),
     contentDigest: digest(content),
     ...overrides,
   };
@@ -33,7 +33,7 @@ test("signatures cover identity, generation, source manifest, bytes and the comb
       { ...good, manifest: { ...good.manifest, sources: ["replacement"] } },
       bundle(undefined, { firmId: "other" }),
       bundle(undefined, { audienceId: "other" }),
-      bundle(undefined, { targetId: "other" }),
+      bundle(undefined, { softwareTargetId: "other" }),
       bundle(undefined, { generation: 1 }),
       bundle(undefined, { generation: 2 }),
       bundle("different"),
@@ -43,7 +43,7 @@ test("signatures cover identity, generation, source manifest, bytes and the comb
       bundle(undefined, { sources: ["one", "one"] }),
     ])
       assert.throws(() => verifyInstructions(bad, trust, db), /invalid/);
-    assert.equal(verifyInstructions(bundle("x".repeat(80000)), trust).manifest.estimatedTokens, 20000);
+    assert.throws(() => verifyInstructions(bundle("x".repeat(60001)), trust));
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const pin = { ...trust, algorithm: "ed25519", key: publicKey.export({ type: "spki", format: "pem" }) };
     const signed = { ...good, signature: sign(null, manifestBytes(good.manifest), privateKey).toString("base64") };
@@ -73,7 +73,7 @@ test("isolated homes deliver a single copy and never split a multibyte character
   const chunks = await Promise.all(
     (await readFile(join(dir, "GEMINI.md"), "utf8")).split("\n").map((p) => readFile(join(dir, p.slice(1)), "utf8")),
   );
-  assert.ok(chunks.every((c) => Buffer.byteLength(c) <= 8192));
+  assert.ok(chunks.every((c) => Buffer.byteLength(c) <= 8000));
   assert.equal(chunks.join(""), data.content);
   const acp = await materializeInstructions(root, data, { id: "third", kind: "acp", adapter: "acp", appendSystemPrompt: true });
   assert.equal(acp.systemPrompt, data.content);
@@ -99,4 +99,40 @@ test("recover reads a pinned signed mirror offline and refuses rollback or execu
   await assert.rejects(invoke("--run", "anything"));
   await writeAtomic(file, JSON.stringify(bundle(undefined, { generation: 2 })));
   await assert.rejects(invoke());
+});
+
+test("a foreign signer scope with a matching trust pin is refused against the local reader before any write", async t => {
+  const root = await temporary(t);
+  const file = join(root, "bundle"), pin = join(root, "pin");
+  let accepted = 0;
+  const store = { acceptGeneration() { accepted++; } };
+  for (const key of Object.keys(scope)) {
+    const other = { [key]: "other" };
+    await writeAtomic(file, JSON.stringify(bundle("valid signature", other)));
+    await writeAtomic(pin, JSON.stringify({ ...trust, ...other }));
+    await assert.rejects(readBundle(file, pin, store, scope), /invalid/);
+    assert.throws(() => verifyInstructions(bundle("valid signature", other), trust));
+    assert.throws(() => verifyInstructions(bundle("missing", { [key]: undefined }), trust));
+  }
+  assert.equal(accepted, 0);
+  assert.deepEqual((await readdir(root)).sort(), ["bundle", "pin"]);
+});
+
+test("count each standalone chunk and each repository file separately at both ceilings", async t => {
+  const root = await temporary(t);
+  const content = "x".repeat(8_000 * 5 + 1_995);
+  assert.equal(tokenCount(instructionChunks(content)), 14000);
+  assert.throws(() => verifyInstructions(bundle(content + "a"), trust));
+  assert.throws(() => verifyInstructions(bundle(content, { estimatedTokens: 13999 }), trust));
+  assert.deepEqual(instructionChunks("a".repeat(7999) + "🐈").map(c => Buffer.byteLength(c)), [7999, 4]);
+  assert.deepEqual(instructionChunks("🐈".repeat(2001)).map(c => Buffer.byteLength(c)), [8000, 4]);
+  await writeAtomic(join(root, "AGENTS.md"), "a");
+  for (const total of [19999, 20000, 20001]) {
+    await writeAtomic(join(root, "GEMINI.md"), "界".repeat(total - 14002) + "x");
+    const repo = await repositoryTokens(root);
+    assert.equal(repo, total - 14000);
+    const verify = () => verifyInstructions(bundle(content), trust, undefined, scope, repo);
+    if (total === 20001) assert.throws(verify, /invalid/);
+    else assert.doesNotThrow(verify);
+  }
 });

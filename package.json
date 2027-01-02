@@ -1,15 +1,15 @@
 {
   "name": "@contextbuild/factory",
   "version": "0.3.5",
-  "description": "Local software verification, app starters and the Context runner",
+  "description": "Open-source craft playbooks, risk-based checks and blind reviews for coding agents",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/contextdotbuild/context-runner.git"
+    "url": "git+https://github.com/contextdotbuild/factory.git"
   },
-  "homepage": "https://github.com/contextdotbuild/context-runner#readme",
+  "homepage": "https://context.build/coding-agents",
   "bugs": {
-    "url": "https://github.com/contextdotbuild/context-runner/issues"
+    "url": "https://github.com/contextdotbuild/factory/issues"
   },
   "keywords": [
     "context",
@@ -44,13 +44,15 @@
   "files": [
     "dist",
     "templates/app",
-    "templates/mobile"
+    "templates/mobile",
+    "craft",
+    "docs"
   ],
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs",
+    "test": "node scripts/check-public-hygiene.mjs && node --test test/*.test.mjs",
     "pretest": "npm run build",
     "verify:task": "npm test"
   },

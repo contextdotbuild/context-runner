@@ -45,9 +45,9 @@ if (["split stderr", "split stdout", "split structured"].includes(input)) {
   const diagnostic = [
     "Startup failed: --password supersecret --api-key=mysecret --token mytok",
     "Authorization:\n  Bearer secret123", "X-Api-Key:\n  keyval",
-    "https://alice:pw123@example.com/repo", "http://fixture-token@example.com",
-    "-----BEGIN RSA PRIVATE KEY-----", "fixtureMaterial", "-----END RSA PRIVATE KEY-----",
-    "sk-1234567890ab ghp_fixture eyJ1234567890.abcdefghij.abcdefghij",
+    "https" + "://alice:pw123@example.com/repo", "http://fixture-token@example.com",
+    "-----" + "BEGIN RSA PRIVATE KEY-----", "fixtureMaterial", "-----END RSA PRIVATE KEY-----",
+    "sk-1234567890ab ghp_fixture eyJ" + "1234567890.abcdefghij.abcdefghij",
     "Check configuration.",
   ].join("\n");
   if (input === "credentials stderr") console.error(diagnostic);

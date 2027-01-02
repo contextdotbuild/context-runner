@@ -8,7 +8,7 @@ import { readPrivate, writeAtomic } from "./secrets.js";
 import type { Paths } from "./state.js";
 
 /** The only place a runner takes a new release from. Never read from Context, config or the environment. */
-export const releaseRepository = "contextdotbuild/context-runner";
+export const releaseRepository = "contextdotbuild/factory";
 /**
  * The repository's own list of branches and tags, as `git ls-remote` reads it. GitHub's REST API allows 60 requests an
  * hour for each address without a sign-in, which an office network, a VPN or a shared CI machine can use up; this does not

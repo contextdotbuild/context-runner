@@ -10,7 +10,36 @@ import { missing, privateDirectory } from "./secrets.js";
 
 const run = promisify(execFile);
 /** `repo` names the repository a project is a copy of, so copies and linked worktrees count once. */
-export type Project = Workspace & { path: string; git: boolean; repo?: string };
+export type Repository = { path: string; repo?: string; repositoryId?: string | number };
+export type Project = Workspace & Repository & { git: boolean };
+
+// Only for exclusions. A matching name is never evidence of ownership or authority.
+function restrictionKey(repo?: string) {
+  if (!repo || !/^github:/i.test(repo)) return repo;
+  const name = repo.toLowerCase().replace(/\/$/, "").replace(/\.git$/, "");
+  return name === "github:contextdotbuild/context-runner" ? "github:contextdotbuild/factory" : name;
+}
+
+function immutableKey(item: Repository) {
+  return item.repositoryId?.toString() ?? /^github(?:-id|:id)?:([0-9]+)$/i.exec(item.repo ?? "")?.[1];
+}
+
+export function restrictedBy(item: Repository, entry: Repository) {
+  const a = restrictionKey(item.repo), b = restrictionKey(entry.repo);
+  const left = immutableKey(item), right = immutableKey(entry);
+  return item.path === entry.path || (!!a && a === b) || (!!left && left === right) ||
+    (left === "1482908004" && b === "github:contextdotbuild/factory") ||
+    (right === "1482908004" && a === "github:contextdotbuild/factory");
+}
+
+export function disabledProjects(projects: Project[], ids: string[]) {
+  const disabled = new Set(ids);
+  const blocked = projects.filter(p => disabled.has(p.id));
+  for (const project of projects) {
+    if (blocked.some(entry => restrictedBy(project, entry))) disabled.add(project.id);
+  }
+  return disabled;
+}
 const safeGitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
 
 function git(cwd: string, args: string[], signal?: AbortSignal) {
@@ -79,7 +108,7 @@ export const nearbyLimit = 50;
 /** Git repositories in the folders that hold the shared projects, one copy of each repository. Never the home folder's. */
 export async function nearby(shared: Project[], skip: (item: Project) => boolean, home = homedir()) {
   const homePath = await realpath(home).catch(() => resolve(home));
-  const known = new Set(shared.flatMap(item => [item.path, item.repo]));
+  const known = new Set(shared.map(item => item.path));
   const folders = new Set(shared.map(item => dirname(item.path)).filter(folder =>
     folder !== "/" && folder !== homePath && !homePath.startsWith(folder + "/")));
   const found = new Map<string, { item: Project; main: boolean; used: number }[]>();
@@ -92,13 +121,14 @@ export async function nearby(shared: Project[], skip: (item: Project) => boolean
         const dotGit = await lstat(join(path, ".git")).catch(() => undefined);
         if (!dotGit || known.has(path)) return;
         const item = await project(path).catch(() => undefined);
-        if (!item?.git || !item.repo || item.path !== path || known.has(item.repo) || skip(item)) return;
+        if (!item?.git || !item.repo || item.path !== path || shared.some(entry => restrictedBy(item, entry)) || skip(item)) return;
         const used = await gitPath(path, "--absolute-git-dir")
           .then(dir => stat(join(dir, "index")), () => undefined)
           .then(info => info?.mtimeMs ?? 0, () => 0);
-        const copies = found.get(item.repo) ?? [];
+        const key = restrictionKey(item.repo)!;
+        const copies = found.get(key) ?? [];
         copies.push({ item, main: dotGit.isDirectory(), used });
-        found.set(item.repo, copies);
+        found.set(key, copies);
       }));
     }
   }

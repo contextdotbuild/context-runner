@@ -86,22 +86,23 @@ export async function liveRead(
         },
       };
       if (sections.has("output") || sections.has("summary"))
-        result.output = { text: t.output ?? "", truncated: t.output?.length === 32000 };
-      if (sections.has("timeline")) {
-        const items = journal
-          .timeline(s.id)
-          .filter((e) => !request.timelineCursor || Number(e.seq) < Number(request.timelineCursor));
-        result.timeline = {
-          items: items.slice(-10),
-          truncated: items.length > 10,
-          nextCursor: items.length > 10 ? String(items.at(-10)!.seq) : undefined,
-        };
+        result.output = { text: redactDiagnostic(t.output ?? ""), truncated: t.output?.length === 32000 };
+      if (sections.has("timeline") || sections.has("outline")) {
+        // Older workers could persist partially normalized failures.
+        const timeline = journal.timeline(s.id).map(e => ({
+          seq: e.seq, status: e.status, at: e.at, summary: typeof e.summary === "string" ? redactDiagnostic(e.summary) : e.summary,
+        }));
+        if (sections.has("timeline")) {
+          const items = timeline.filter(e => !request.timelineCursor || Number(e.seq) < Number(request.timelineCursor));
+          result.timeline = {
+            items: items.slice(-10),
+            truncated: items.length > 10,
+            nextCursor: items.length > 10 ? String(items.at(-10)!.seq) : undefined,
+          };
+        }
+        if (sections.has("outline"))
+          result.outline = timeline.slice(-5).map(e => ({ seq: e.seq, summary: e.summary ?? e.status }));
       }
-      if (sections.has("outline"))
-        result.outline = journal
-          .timeline(s.id)
-          .slice(-5)
-          .map((e) => ({ seq: e.seq, summary: e.summary ?? e.status }));
       if (sections.has("interactions")) result.interactions = t.interaction ? [t.interaction] : [];
       if (sections.has("queue"))
         result.queue = journal

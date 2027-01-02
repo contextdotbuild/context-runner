@@ -235,7 +235,7 @@ export class Journal extends SessionStore {
         .run(status, Date.now(), claim.spoolId);
       if (sessionId && state) {
         this.db.prepare("UPDATE sessions SET state = ?, updatedAt = ? WHERE id = ?")
-          .run(state, Date.now(), sessionId);
+          .run(outcome?.resumable === false ? "blocked" : state, Date.now(), sessionId);
       }
       if (outcome) this.enqueue(claim, sessionId, outcome);
     });

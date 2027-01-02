@@ -1,9 +1,11 @@
+import { checkMasked, diagnostics, installFailure, messageFor, witnesses } from "./failure-cases.mjs";
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import { Journal, lock } from "../dist/journal.js";
+import { liveRead } from "../dist/live-read.js";
 import { McpClient } from "../dist/mcp.js";
 import { authorize } from "../dist/oauth.js";
 import { project, workingDirectory, writableGitDirectories } from "../dist/projects.js";
@@ -334,20 +336,25 @@ for (const [mode, kind] of [
 test("a failed report bypassing the decoder is masked at the journal boundary", async t => {
   const { journal, target, runner, state, paths } = await fixture(t);
   const claim = journal.begin(command(target.id));
-  const raw = { status: "failed", summary: "Failed: --password fixtureFlag",
-    fullReport: "Cookie:\nsession=fixtureSession\nPlease run /login" };
+  const raw = { status: "failed", summary: "Failed: --pass\x1b[31mword\x1b[0m \\\n fixtureFlag",
+    fullReport: "Cookie:\nsession=fixtureSession\n--token \\\r\n  fixtureToken\nPlease run /login" };
   journal.finish(claim, undefined, raw);
   const [{ report, seq }] = journal.reports();
   assert.equal(report.summary, "Failed: [redacted]");
-  assert.equal(report.fullReport, "[redacted]\nPlease run /login");
+  assert.equal(report.fullReport, "[redacted]\n[redacted]\nPlease run /login");
 
   // Simulate a pending report written before the upgrade.
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const db = new DatabaseSync(paths.journal);
   try {
-    db.prepare("UPDATE reports SET payload = ? WHERE seq = ?").run(JSON.stringify({ ...report, ...raw }), seq);
+    const legacy = { ...report, ...raw, summary: raw.summary.replaceAll("\x1b", "") };
+    db.prepare("UPDATE reports SET payload = ? WHERE seq = ?").run(JSON.stringify(legacy), seq);
   } finally { db.close(); }
+  state.blockedReports = true;
+  await assert.rejects(runner.tick(signal()), /HTTP 503/);
+  state.blockedReports = false;
   await runner.tick(signal());
+  assert.deepEqual(state.attempts, [report, report]);
   assert.deepEqual(state.reports, [report]);
   assert.deepEqual(journal.reports(), []);
 });
@@ -485,4 +492,73 @@ test("the supervisor wakes when a worker reports progress after session attach",
     journal.finish(claim, undefined, undefined);
     release();
   }
+});
+
+for (const kind of ["codex", "claude_code"]) {
+  for (const [label, sample, stream = "structured"] of [
+    ...witnesses, ...["structured", "stdout", "stderr"].map(pipe => [pipe, diagnostics.join("\n"), pipe]),
+  ]) {
+    test(kind + " masks " + label + " before SQLite, HTTP delivery and retry", async t => {
+      const { journal, target, runner, state, shim, paths, config } = await fixture(t);
+      await saveConfig(paths, { ...config, kind });
+      await installFailure(shim.folder, kind, stream, messageFor(sample, stream === "structured"));
+      state.commands.push(command(target.id));
+      await runner.tick(signal());
+      const { report } = await until(() => journal.reports().find(item => item.report.status === "failed"), 15000);
+      assert.equal(state.attempts.length, 0);
+      assert.equal(report.resumable, false);
+      checkMasked(report.summary);
+      if (stream === "structured") checkMasked(report.fullReport);
+      assert.doesNotMatch(JSON.stringify(journal.reports()), /FixtureMarker/i);
+      if (report.externalThreadId) {
+        const id = report.externalThreadId;
+        assert.equal(journal.session(id).state, "blocked");
+        assert.doesNotMatch(JSON.stringify([journal.timeline(id), journal.thread(id)]), /FixtureMarker/i);
+        if (stream === "structured") checkMasked(journal.thread(id).output);
+      }
+
+      state.blockedReports = report.reportId;
+      await assert.rejects(runner.tick(signal()), /HTTP 503/);
+      assert.equal(state.attempts.at(-1).reportId, report.reportId);
+      assert.doesNotMatch(JSON.stringify(state.attempts), /FixtureMarker/i);
+      state.blockedReports = false;
+      await runner.tick(signal());
+      const { receipt, ...wire } = report;
+      assert.deepEqual(state.attempts.filter(item => item.reportId === report.reportId), [wire, wire]);
+      assert.deepEqual(state.reports.find(item => item.status === "failed"), wire);
+      assert.deepEqual(journal.reports(), []);
+    });
+  }
+}
+
+test("recovered failures and legacy session reads mask credentials before returning text", async t => {
+  const { journal, runner, target, paths } = await fixture(t);
+  const claim = journal.begin(command(target.id));
+  journal.invoke(claim, target.path);
+  const id = randomUUID();
+  const message = messageFor(diagnostics.join("\n"));
+  await writeFile(join(paths.spool, claim.spoolId), [
+    JSON.stringify({ type: "thread.started", thread_id: id }),
+    JSON.stringify({ type: "turn.failed", error: { message } }),
+  ].join("\n"));
+  await runner.recover();
+  const [{ report }] = journal.reports();
+  assert.equal(report.status, "failed");
+  assert.equal(report.resumable, false);
+  assert.equal(journal.session(id).state, "blocked");
+  checkMasked(report.summary);
+  checkMasked(journal.timeline(id).at(-1).summary);
+
+  const legacy = message.replaceAll("\x1b", "");
+  journal.patch(id, { output: legacy });
+  const db = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(paths.journal);
+  try {
+    db.prepare("UPDATE timeline SET summary = ? WHERE session = ?").run(legacy, id);
+  } finally { db.close(); }
+  const { result } = await liveRead({
+    kind: "inspect", requestId: "read", externalThreadId: id, sections: ["timeline", "output", "outline"],
+  }, journal, new Map([[target.id, target]]), paths.worktrees, signal());
+  checkMasked(result.output.text);
+  checkMasked(result.timeline.items.at(-1).summary);
+  checkMasked(result.outline.at(-1).summary);
 });

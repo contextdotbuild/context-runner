@@ -163,7 +163,7 @@ export async function mock(t) {
       if (params.name === "coding_runner_report") {
         const report = params.arguments;
         state.attempts.push(report);
-        if (state.blockedReports) return json(503, {});
+        if (state.blockedReports === true || state.blockedReports === report.reportId) return json(503, {});
         // The runner route refuses a request over its 1 MiB cap before reading it.
         if (state.tooLarge === "always" || (state.tooLarge && "fullReport" in report)) return json(413, {});
         // A Context from before the whole report refuses the unknown field, as its strict schema does.

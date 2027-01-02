@@ -5,12 +5,13 @@ import { access, readFile, stat } from "node:fs/promises";
 import { closeSync, constants, openSync, fstatSync, fsyncSync, readSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { stripVTControlCharacters } from "node:util";
+import { normalizeDiagnostic, redactDiagnostic } from "./diagnostics.js";
 import { depths, type BuildDepth, type ExecutionMode } from "./profile.js";
 import type { Installed } from "./toolkit.js";
 import { isReasoningLevel, record, RunnerError, type RunnerKind, type Report, type StartOptions } from "./protocol.js";
 
-export type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl">;
+export { redactDiagnostic } from "./diagnostics.js";
+export type Outcome = Pick<Report, "status" | "resumable" | "summary" | "fullReport" | "prUrl">;
 type DecoderCallbacks = { observedModel?: (model: string) => void; session: (id: string) => void; result: (outcome: Outcome) => void };
 export type TurnOptions = import("./authority.js").Authority & {
   currentGrant?: () => import("./authority.js").Grant | undefined;
@@ -46,57 +47,8 @@ const maxOutput = 4 * 1024 * 1024;
 const maxDiagnosticInput = 8 * 1024;
 const maxDiagnostic = 1_200;
 
-// Keep a bare -p print switch, including when another option follows it.
-const secretFlag = /(?<![\w-])(?:--(?:pass(?:word|wd)?|(?:access-|refresh-|auth-)?token|api-?key|secret|client-secret|private-key|auth|bearer|cookie)(?:\s*=\s*|\s+)|-p(?:\s*=\s*|\s+(?![-\s])))/;
-const secretField = /["']?\b\w*(?:password|passwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key|bearer|cookie|credential|authorization)["']?\s*[:=]\s*/;
-const headerName = /(?:proxy\s*-\s*)?authorization|(?:set\s*-\s*)?cookie|x\s*-\s*(?:api\s*-\s*key|(?:auth|access)\s*-\s*token)/;
-// Whitespace after the colon includes blank lines up to the first value, even without indentation.
-const header = String.raw`(?:(?:--header|-H)(?:\s*=\s*|\s+))?["']?\b(?:${headerName.source})["']?\s*:\s*`;
-const scheme = /(?:bearer|basic|token|digest)\s+/;
-const credentialPrefix = new RegExp(
-  String.raw`(?:(?<header>${header})|${secretFlag.source}|${secretField.source})(?:${scheme.source})?|\b(?:bearer|basic)\s+`,
-  "giu",
-);
-const secretValue = /^(?:"(?:[^"\\]|\\[\s\S])*"?|'(?:[^'\\]|\\[\s\S])*'?|(?:\\[^\r\n]|[^\s\\])+)/u;
-const headerValue = /^[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/u;
-// A wrapped cookie can also continue with an unindented name=value pair.
-const cookieValue = /^[^\r\n]*(?:\r?\n(?:[ \t]+|(?=[^\s=;:,]+[ \t]*=))[^\r\n]*)*/u;
-
-// Match each prefix before consuming values, so one header cannot swallow the next split flag or header.
-function redactFields(text: string) {
-  let result = "";
-  let offset = 0;
-  for (const match of text.matchAll(credentialPrefix)) {
-    const start = match.index + match[0].length;
-    const rest = text.slice(start);
-    const quoted = /^["']/u.test(rest);
-    const cookie = /cookie/iu.test(match[0]);
-    const compound = cookie || match.groups?.header || /digest/iu.test(match[0]) || (!quoted && match[0].includes(":"));
-    // A quoted value can span more lines than the header, or end before the last cookie pair.
-    const fieldLength = quoted || !compound ? secretValue.exec(rest)?.[0].length ?? 0 : 0;
-    const headerLength = compound ? (cookie ? cookieValue : headerValue).exec(rest)![0].length : 0;
-    if (match.index >= offset) result += text.slice(offset, match.index) + "[redacted]";
-    offset = Math.max(offset, start + Math.max(fieldLength, headerLength));
-  }
-  return result + text.slice(offset);
-}
-
-const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_pat_\w+|xox[baprs]-[\w-]+|AIza[\w-]{20,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/gu;
-
-export function redactDiagnostic(text: string) {
-  const masked = text
-    // The capture limit can cut a key off before the end marker.
-    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/giu, "[redacted]")
-    .replace(/(?<![\w+.-])[a-z][\w+.-]*:\/\/\S*\?\S*/giu, "[redacted]")
-    .replace(/:\/\/[^\s/]+@/gu, "://[redacted]@");
-  return redactFields(masked)
-    .replace(knownToken, "[redacted]")
-    // Retain the fallback for opaque values and shorter keys.
-    .replace(/\bsk-\S+|[A-Za-z0-9_+-]{32,}/gu, "[redacted]");
-}
-
 export function redactFailure<T extends Outcome>(outcome: T): T {
-  if (outcome.status !== "failed") return outcome;
+  if (outcome.status !== "failed" && outcome.status !== "cancelled") return outcome;
   return {
     ...outcome,
     ...(outcome.summary && { summary: redactDiagnostic(outcome.summary) }),
@@ -106,14 +58,13 @@ export function redactFailure<T extends Outcome>(outcome: T): T {
 
 /** Plain-text CLI diagnostic from stderr or non-JSON stdout when a CLI exits without a structured result. */
 function diagnosticText(text: string): string | undefined {
-  const plain = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim();
+  const plain = normalizeDiagnostic(text).trim();
   if (!plain) return;
   // Keep raw records and truncated JSON out of the diagnostic.
   if ((plain.startsWith("{") || plain.startsWith("[")) && parseJson(plain)) return;
   if (/^[ \t]*(?:\{|\[)\s*["{]/mu.test(plain)) return;
-  const withoutFrames = plain.slice(0, maxDiagnosticInput).replace(/^[ \t]*at[ \t]+\S+.*$/gmu, "").replace(/\\\r?\n[ \t]*/gu, "");
-  const masked = redactDiagnostic(withoutFrames.replace(/(?<=\w)-\r?\n[ \t]*/gu, "-"));
-  const cleaned = redactDiagnostic(masked.replace(/\s+/g, " ").trim());
+  const masked = redactDiagnostic(plain.replace(/^[ \t]*at[ \t]+\S+.*$/gmu, ""));
+  const cleaned = redactDiagnostic(masked.slice(0, maxDiagnosticInput).replace(/\s+/g, " ").trim());
   if (!cleaned) return undefined;
   return cleaned.length > maxDiagnostic ? before(cleaned, maxDiagnostic - 1).trimEnd() + "…" : cleaned;
 }
@@ -273,9 +224,9 @@ export const summaryLimit = 7_500;
 /** The longest whole report Context keeps beside a cut summary. */
 export const fullReportLimit = 200_000;
 
-function summaryText(text: unknown, fallback?: string) {
-  if (typeof text !== "string") return fallback;
-  return text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim() || fallback;
+function summaryText(text: unknown) {
+  if (typeof text !== "string") return;
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim() || undefined;
 }
 
 const count = (value: number) => value.toLocaleString("en-US");
@@ -297,13 +248,17 @@ export function reportText(text: string): Pick<Report, "summary" | "fullReport">
   return { summary, fullReport: before(text, fullReportLimit - ending.length) + ending };
 }
 
-function ended(status: "idle" | "failed", text: string): Outcome {
-  const prUrl = status === "idle" ? text.match(prPattern)?.[0] : undefined;
-  return { status: prUrl ? "pr_opened" : status, ...reportText(status === "failed" ? redactDiagnostic(text) : text), prUrl };
+function failureText(value: unknown) {
+  return typeof value === "string" ? redactDiagnostic(value).trim() || undefined : undefined;
 }
 
-export function success(text: string | undefined) {
-  return ended("idle", text ?? "The coding turn finished.");
+function failed(value: unknown, fallback: string): Outcome {
+  return { status: "failed", resumable: false, ...reportText(failureText(value) ?? fallback) };
+}
+
+export function success(text = "The coding turn finished."): Outcome {
+  const prUrl = text.match(prPattern)?.[0];
+  return { status: prUrl ? "pr_opened" : "idle", ...reportText(text), prUrl };
 }
 
 export function outputDecoder(kind: RunnerKind, expected: string | undefined, callbacks: DecoderCallbacks) {
@@ -329,7 +284,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
     const event = parseJson(line);
     if (!event) {
       // Keep split headers and key blocks together until the diagnostic is sanitized.
-      if (plainFailure.length < maxDiagnosticInput) plainFailure += (line + "\n").slice(0, maxDiagnosticInput - plainFailure.length);
+      plainFailure += line + "\n";
       return;
     }
     if (typeof event.model === "string") callbacks.observedModel?.(event.model);
@@ -338,9 +293,9 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
       const item = record(event.item);
       if (item.type === "agent_message") text = summaryText(item.text) ?? text;
     }
-    if (event.type === "error") failure = summaryText(event.message);
+    if (event.type === "error") failure = failureText(event.message);
     if (event.type === "turn.failed") {
-      finish(ended("failed", summaryText(record(event.error).message, failure ?? "Codex could not complete the turn.")!));
+      finish(failed(record(event.error).message, failure ?? "Codex could not complete the turn."));
     }
     if (event.type === "turn.completed") {
       if (!observed) throw new RunnerError("Codex finished without confirming a native session ID.");
@@ -358,11 +313,11 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
         if (data?.type !== "result") return;
         const models = Object.keys(record(data.modelUsage));
         if (models.length === 1) callbacks.observedModel?.(models[0]);
-        const failed = data.is_error === true || data.subtype !== "success";
-        if (data.session_id !== undefined || !failed) attach(data.session_id);
+        const isFailure = data.is_error === true || data.subtype !== "success";
+        if (data.session_id !== undefined || !isFailure) attach(data.session_id);
         const errors = Array.isArray(data.errors) ? data.errors.filter(error => typeof error === "string").join("\n") : undefined;
-        const outcome = failed
-          ? ended("failed", summaryText(errors || data.result, "Claude Code could not complete the turn.")!)
+        const outcome = isFailure
+          ? failed(errors || data.result, "Claude Code could not complete the turn.")
           : success(summaryText(data.result));
         finish(outcome);
         return;
@@ -429,11 +384,11 @@ async function supervise(
       cwd: options.cwd, env, stdio: ["pipe", file, "pipe"], detached: ownGroup,
     });
     // Drain the pipe even after the capture limit so a noisy CLI can still exit.
-    const stderr = Buffer.alloc(maxDiagnosticInput);
+    const stderr = Buffer.alloc(maxDiagnosticInput + 1);
     let stderrBytes = 0;
     child.stderr?.on("error", () => undefined);
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBytes < maxDiagnosticInput) stderrBytes += chunk.copy(stderr, stderrBytes);
+      if (stderrBytes < stderr.length) stderrBytes += chunk.copy(stderr, stderrBytes);
     });
     // Descendants can inherit stderr and keep the child's close event waiting indefinitely.
     let drain: NodeJS.Timeout | undefined;
@@ -500,8 +455,10 @@ async function supervise(
         output.push(decoder.end());
         const { finished, failure } = output.end();
         if (!finished) {
-          // Ignore an incomplete UTF-8 character at the capture boundary.
-          const stderrText = new StringDecoder("utf8").write(stderr.subarray(0, stderrBytes));
+          // Discard a partial final line at the capture bound, where a credential might be incomplete.
+          const complete = stderrBytes > maxDiagnosticInput
+            ? stderr.lastIndexOf(10, maxDiagnosticInput) + 1 : stderrBytes;
+          const stderrText = stderr.toString("utf8", 0, complete);
           throw new RunnerError(failure ?? diagnosticText(stderrText) ??
             `${label(options.kind)} exited without a structured result (${signal ?? code ?? "unknown status"}).`);
         }

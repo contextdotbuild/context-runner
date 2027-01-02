@@ -204,7 +204,7 @@ async function work({
           ? undefined
           : {
               status: reason === "shutdown" && session ? "cancelled" : "failed",
-              ...(session ? { resumable: false } : {}),
+              resumable: false,
               summary,
             },
         session ? (resume ? "idle" : "blocked") : undefined,

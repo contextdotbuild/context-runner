@@ -134,7 +134,7 @@ export class Runner {
             if (!session) this.journal.attach(claim, id, cwd, claim.title, false);
             session = id;
           },
-          result: outcome => this.journal.finish(claim, session, redactFailure(outcome), session ? "idle" : undefined),
+          result: outcome => this.journal.finish(claim, session, outcome, session ? "idle" : undefined),
         });
       }
     } catch {

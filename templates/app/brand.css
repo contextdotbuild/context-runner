@@ -1,0 +1,13 @@
+/* Replace these defaults with the company's own type and colors. */
+:root {
+  --brand-ink: CanvasText;
+  --brand-paper: Canvas;
+  --brand-font: system-ui, sans-serif;
+}
+html { background:var(--brand-paper); }
+body { color:var(--brand-ink); font-family:var(--brand-font); }
+.ctx-page { max-width:600px; }
+.ctx-card { box-shadow:none; background:transparent; padding-inline:0; }
+.ctx-masthead h1 { color:inherit; font-family:inherit; }
+.ctx-input { color:inherit; background:transparent; border-color:currentColor; }
+.ctx-button { background:var(--brand-ink); color:var(--brand-paper); }

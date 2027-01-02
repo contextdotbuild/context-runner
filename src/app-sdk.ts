@@ -44,7 +44,7 @@ function authenticate(req: GateRequest, config: GateConfig) {
   if (!timingSafeEqual(expected, Buffer.from(sig, "hex"))) deny();
   if (config.kind === "public_website") {
     if (role !== "public" || userId || delegatedToken || theme) deny();
-  } else if (config.kind !== "internal_app" || !userId.trim() || !role.trim() || role === "public") deny();
+  } else if ((config.kind !== "internal_app" && config.kind !== "mobile_app") || !userId.trim() || !role.trim() || role === "public") deny();
   return { identity: { userId, firmId, appId, role, theme }, delegatedToken, visitorKey, publicOrigin };
 }
 
@@ -95,7 +95,7 @@ export function createAppClient(req: GateRequest, options: BridgeConfig) {
       headers["x-context-visitor-key"] = visitorKey;
       headers["x-context-public-origin"] = publicOrigin;
     } else {
-      if (kind !== "internal_app" || !delegatedToken.trim()) deny();
+      if ((kind !== "internal_app" && kind !== "mobile_app") || !delegatedToken.trim()) deny();
       headers.authorization = "Bearer " + delegatedToken;
     }
     const response = await fetch(base.href.replace(/\/$/, "") + "/" + route, {

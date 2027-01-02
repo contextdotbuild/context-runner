@@ -23,7 +23,10 @@ import { readConfig, readHealth, saveConfig, statePaths, type Config, type Paths
 import { releaseRepository } from "./updater.js";
 
 const line = `npx --yes github:${releaseRepository}`;
-const usage = `Connect once and run coding tasks from Context.
+const usage = `Run Factory locally or connect a project to Context.
+
+  factory init
+  factory mcp
 
   context-runner connect <claude|codex> [--project <dir>...] [--name <label>]
                          [--url <mcp-runner-url> | --staging] [--full-access | --yolo]
@@ -394,6 +397,13 @@ async function requiredConfig(paths: Paths) {
 async function main([command, ...args]: string[]) {
   if (!command || command === "--help" || command === "-h" || args[0] === "--help") {
     console.log(usage);
+    return;
+  }
+  if (command === "mcp" && !args.length) {
+    return (await import("./mcp-server.js")).serveFactory(controller.signal);
+  }
+  if (command === "init" && !args.length) {
+    console.log(JSON.stringify((await import("./init.js")).initProject()));
     return;
   }
   if (command === "_service") {

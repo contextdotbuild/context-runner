@@ -28,3 +28,11 @@ Like the Clients page, it follows their theme and stays readable at 390px.
 A visitor can send a contact request without seeing team data or signing in.
 Before publishing, the owner checks the permissions and previews realistic, empty and error states.
 Live requests go through the Team Server Auth Gate and the configured Context App Data Bridge.
+
+## Standalone factory
+A developer starts in a local checkout with no connection or saved credentials.
+Initialize the project, run its checks and review against the same written expectations.
+Like npm init, preserve existing work. Like other stdio tools, reserve stdout for protocol messages.
+Compare the same blind holdout across mixes, including the cost of rejected attempts.
+Generate an Expo project for iPhone and Android. Keep sign-in behind the team gate.
+Refuse a store handoff without the customer's own account and the right build host.

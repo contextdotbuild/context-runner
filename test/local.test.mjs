@@ -44,7 +44,7 @@ test("risk matches syntax, raises only, and stronger checks retain every quick p
   for (const name of ["README.md", "src/theme.css", "copy/en.json"]) assert.equal(at(name), "instant");
   assert.equal(at("src/ui.ts"), "standard");
   for (const name of ["src/routes/new.ts", "schema.sql", "package-lock.json"]) assert.equal(at(name), "verified");
-  for (const name of ["migrations/01.sql", "src/updater.ts", "scripts/self-update.sh"]) assert.equal(at(name), "critical");
+  for (const name of ["migrations/01.sql", "src/updater.ts", "scripts/self-update.sh", "src/auth/check.ts", "billing/amount.ts"]) assert.equal(at(name), "critical");
   assert.equal(calibrate([{ path: "apps/one/a", lines: 1 }, { path: "apps/two/a", lines: 1 }]).depth, "critical");
   assert.equal(calibrate([], [], "standard", "verified").depth, "verified");
   assert.equal(calibrate([{ path: "private/a", lines: 1 }], ["private/**"], "instant").depth, "critical");
@@ -100,6 +100,8 @@ test("init, sync, scope comparison and scoped mutation run from the project fron
   const output = await run("verify");
   assert.match(output, /checked/);
   assert.match(output, /^\["ledger\/a"\]$/m);
+  await write("factory.json", JSON.stringify({ commands: { mutation: 'echo "$FACTORY_CRITICAL_PATHS"' } }));
+  assert.equal(JSON.parse(await run("depth", "--depth", "instant")).depth, "critical");
   assert.throws(() => checkAttribution(["Co", "Authored", "By"].join("-") + ": sample"), /attribution/);
 });
 
@@ -128,7 +130,7 @@ test("real isolated ACP processes see different files and return a single-family
   await git("commit", "-qm", "starter");
   await writeFile(tool, `#!/usr/bin/env node
 import {createInterface} from "node:readline";
-import {existsSync} from "node:fs";
+import {readFileSync} from "node:fs";
 const send = frame => console.log(JSON.stringify({jsonrpc:"2.0", ...frame}));
 for await (const line of createInterface({input:process.stdin})) {
   const {id, method, params} = JSON.parse(line);
@@ -137,7 +139,12 @@ for await (const line of createInterface({input:process.stdin})) {
   if (method === "session/prompt") {
     const input = params.prompt[0].text;
     const code = input.startsWith("Review this checkout");
-    if (existsSync(${JSON.stringify(join(cwd, "private.txt"))}) !== code) process.exit(2);
+    try {
+      readFileSync(${JSON.stringify(join(cwd, "private.txt"))});
+      if (!code) process.exit(2);
+    } catch (error) {
+      if (code || !["EPERM", "EACCES", "ENOENT"].includes(error.code)) process.exit(2);
+    }
     if (!code && (input.includes(${JSON.stringify(cwd)}) || !input.includes("Choose two dates.") || process.env.INIT_CWD)) process.exit(3);
     const text = JSON.stringify({walked:code,findings:[]});
     send({method:"session/update",params:{sessionId:"fresh",update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}});
@@ -152,4 +159,11 @@ for await (const line of createInterface({input:process.stdin})) {
   const [receipt] = await readdir(join(cwd, ".factory/receipts"));
   assert.equal(receipt, result.sha + ".json");
   assert.equal(JSON.parse(await read(".factory/receipts/" + receipt)).singleFamilyWarning, true);
+  const other = join(await temporary(t), "second");
+  const script = (await readFile(tool, "utf8")).replace('actualFamily:"sample",actualModel:"one"',
+    'actualFamily:"another",actualModel:"two"');
+  await writeFile(other, script, { mode: 0o700 });
+  const pair = JSON.parse(await run("review", "--provider", "acp:" + tool, "--provider", "acp:" + other));
+  assert.equal(pair.distinctFamilies, 2);
+  assert.equal(pair.singleFamilyWarning, false);
 });

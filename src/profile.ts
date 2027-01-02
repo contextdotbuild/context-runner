@@ -16,7 +16,7 @@ export const verified_build = {
 } as const;
 export const depths = {
   quick_change, verified_build,
-  instant: { label: "Instant", checks: ["build"], renderChecks: 0, verificationRounds: 0, distinctFamilies: 0, maxRepairWaves: 0 },
+  instant: { label: "Instant", checks: ["build", "typecheck"], renderChecks: 0, verificationRounds: 0, distinctFamilies: 0, maxRepairWaves: 0 },
   standard: { ...quick_change, label: "Standard" },
   verified: { ...verified_build, label: "Verified" },
   critical: { ...verified_build, label: "Critical", checks: [...verified_build.checks, "scoped_mutation"] },
@@ -44,21 +44,24 @@ export function calibrate(changes: Change[], criticalPaths: string[] = [], reque
   let lines = 0;
   for (const { path, lines: count, widened, target } of changes) {
     lines += count;
-    const unit = target ?? /^(?:apps|packages|services|targets)\/([^/]+)\//.exec(path)?.[0];
+    const unit = /^(?:apps|packages|services|targets)\/([^/]+)\//.exec(path)?.[0] ?? target;
     if (unit) targets.add(unit);
     if (criticalPaths.some(pattern => matchesGlob(path, pattern) || path.startsWith(pattern.replace(/\/$/, "") + "/"))) {
       critical.push(path);
       match("critical", "criticalPaths");
     }
+    if (/(^|\/)(auth|billing|permissions|redaction|privacy|external-send)([./_-]|$)/i.test(path))
+      match("critical", "access, money or data protection");
     if (widened) match("critical", "scope widening");
-    if (/(^|\/)(migrations?|migrate|self-update|updater|release|supervisor|verification)([./_-]|$)/i.test(path))
+    if (/(^|\/)(migrations?|migrate|backfills?|self-update|updater|release|supervisor|verification)([./_-]|$)/i.test(path))
       match("critical", "migration or release");
-    if (/(^|\/)(routes?|api|schema|targets?|context-app\.json|factory\.json|package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.(toml|lock)|requirements\.txt|pyproject\.toml|go\.(mod|sum))([./_-]|$)/i.test(path))
+    if (/(^|\/)(routes?|api|schema|integrations?|targets?|context-app\.json|factory\.json|package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.(toml|lock)|requirements\.txt|pyproject\.toml|go\.(mod|sum))([./_-]|$)/i.test(path))
       match("verified", "route, schema, dependency or target");
     if (!/\.(mdx?|txt|rst|css|scss|less|po)$/i.test(path) && !/(^|\/)(copy|locales)\/.*\.json$/i.test(path))
       match("standard", "implementation");
   }
   if (targets.size > 1) match("critical", "multiple targets");
+  if (changes.length > 3) match("standard", "more than three files");
   if (lines > 5) match("standard", "more than five lines");
   if (floor === "instant") reasons.add(changes.length ? "small copy, style or documentation" : "no changes");
   const depth = raise(floor, requested, semantic);
@@ -86,7 +89,7 @@ export function verifyBuild(depth: BuildDepth, evidence: {
   const policy = depths[buildDepth(depth)];
   if (evidence.build !== true || rounds.length !== policy.verificationRounds ||
       !Number.isInteger(repairWaves) || repairWaves < 0 || repairWaves > policy.maxRepairWaves) return false;
-  if (policy.renderChecks && (evidence.typecheck !== true || evidence.renders !== policy.renderChecks)) return false;
+  if (evidence.typecheck !== true || (policy.renderChecks && evidence.renders !== policy.renderChecks)) return false;
   if (!policy.verificationRounds) return true;
   if (evidence.expectations !== true || evidence.tests !== true) return false;
   const [reviews] = rounds;

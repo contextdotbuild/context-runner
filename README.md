@@ -29,15 +29,15 @@ misses the loss. Write down what should survive, then give a fresh reviewer
 the same starting point as a user.
 
 1. **Describe the outcome.** In about 30 lines, name the user, setup, first three actions and visible results. Include a way back.
-2. **Match checks to risk.** Run `factory depth --base main` to see the minimum tier and the rules that matched. Uncommitted and untracked files count too.
-3. **Get two independent views.** The code reviewer sees the checkout. The use-test reviewer gets the expectations and preview in a fresh directory without a repository mount. Neither gets the other's report.
+2. **Match checks to risk.** Run `factory depth` for local changes or `factory depth --base main` to see the minimum tier and the rules that matched. Uncommitted and untracked files count too.
+3. **Get two independent views.** Run `factory review`. The code reviewer sees the checkout. The use-test reviewer gets the expectations and preview in a fresh directory without a repository mount. Neither gets the other's report.
 
 | Tier | What raises the floor |
 | --- | --- |
-| 1. Instant | Up to five lines of copy, styles or docs |
+| 1. Instant | Up to five lines of copy, styles or docs across at most three files |
 | 2. Standard | Implementation changes or a larger edit |
 | 3. Verified | Routes, schemas, dependencies or target configuration |
-| 4. Critical | Protected paths, wider permissions, migrations, self-updates or multiple targets |
+| 4. Critical | Protected paths, authentication, billing, wider permissions, migrations, self-updates or multiple targets |
 
 `factory verify` checks Git whitespace and commit attribution and runs
 `npm run verify:task`. Include build, typecheck, a render check and tests in that

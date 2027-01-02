@@ -102,6 +102,8 @@ async function work({
       if (instructions && dirname(instructions.trustFile) !== join(options.stateRoot, "secrets")) {
         throw new RunnerError("Instruction trust must be provisioned in private runner storage.");
       }
+      if (instructions && (!claim.softwareGrantUserId || !claim.softwareTargetId))
+        throw new RunnerError("Signed instructions require a software grant.");
       const material: { instructionDigest?: string; instructionEnv?: NodeJS.ProcessEnv; systemPrompt?: string } = instructions
         ? await materializeInstructions(
             join(options.stateRoot, "instructions", claim.taskId ? digest(claim.taskId) : id),

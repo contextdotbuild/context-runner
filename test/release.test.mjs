@@ -202,6 +202,9 @@ test("an install keeps the release that ran as a fallback, and the launcher retu
 
   const { version, release } = await installRelease(paths);
   assert.equal(await releaseVersion(paths, release), version);
+  const installed = join(paths.installed, release, "dist", "cli.js");
+  const { stdout } = await exec(process.execPath, [installed, "craft", "show", "reality-probes"], { cwd: root });
+  assert.match(stdout, /builder_authored_oracle/);
   assert.deepEqual(await readLauncher(paths), { release, previous: "0.1.0" });
 
   // Swap in a release that fails to start.
@@ -298,10 +301,17 @@ test("self-update runs the same update command from exactly the release tag of t
   assert.equal(await readFile(join(root, "home"), "utf8"), paths.root);
 });
 
-test("legacy Git smart-HTTP transport still serves the same release after the repository rename", async () => {
-  const tag = "refs/tags/v0.3.5";
-  const read = async name => (await exec("git", ["ls-remote", "--exit-code", "https://github.com/" + name + ".git", tag],
-    { timeout: 20000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } })).stdout;
+test("the legacy smart-HTTP address serves the canonical tags without redirects", async () => {
+  async function read(name) {
+    const response = await fetch("https://github.com/" + name + ".git/info/refs?service=git-upload-pack", {
+      headers: { "user-agent": "git/2.0 (context-runner)" }, redirect: "error", signal: AbortSignal.timeout(20000),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "application/x-git-upload-pack-advertisement");
+    const body = await response.text();
+    assert.ok(releaseTags(body).includes("v0.3.5"));
+    return body.match(/[a-f0-9]{40} refs\/tags\/v0\.3\.5\b/)[0];
+  }
   assert.equal(await read("contextdotbuild/context-runner"), await read(releaseRepository));
 });
 

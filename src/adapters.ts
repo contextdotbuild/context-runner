@@ -26,6 +26,8 @@ export type TurnOptions = import("./authority.js").Authority & {
   startOptions?: StartOptions;
   fullAccess: boolean;
   readOnly?: boolean;
+  /** Standalone use tests only, inside the separate filesystem sandbox. */
+  previewHost?: string;
   stateRoot: string;
   gitDirs?: readonly string[];
   path: string;
@@ -171,6 +173,7 @@ export function launchArgs(
   readOnly = false,
   mcpServers: readonly string[] = [],
   platform = process.platform,
+  previewHost?: string,
 ) {
   if (sessionId && !nativeId(sessionId)) throw new RunnerError("The native session ID is invalid.");
   if (reasoningLevel !== undefined && !isReasoningLevel(reasoningLevel)) {
@@ -182,6 +185,14 @@ export function launchArgs(
   const extraDirs = writable.flatMap(dir => ["--add-dir", dir]);
   if (kind === "claude_code") {
     const expected = sessionId ?? randomUUID();
+    if (readOnly && previewHost) {
+      return {
+        expected,
+        args: ["-p", "--output-format", "json", "--session-id", expected,
+          "--tools", "WebFetch", "--allowedTools", "WebFetch(domain:" + previewHost + ")",
+          "--strict-mcp-config", "--permission-prompts", "none", "--settings", '{"disableAllHooks":true}'],
+      };
+    }
     if (readOnly) {
       // Only tools that read files: no shell, no edits, no web, no MCP. Without a shell the sandbox has nothing to
       // confine, so a machine without one still runs reads. Reads outside the worktree need an approval nobody gives.
@@ -232,8 +243,9 @@ export function launchArgs(
   }
   const denyRead = privatePaths.map(path => JSON.stringify(path) + '="deny"').join(", ");
   const permissions = 'permissions.context_runner={extends=":workspace",network={enabled=true},filesystem={' + denyRead + '}}';
-  // The read-only profile has no writable folder and no network, even on a runner with full access.
-  const readOnlyProfile = 'permissions.context_runner_read={extends=":read-only",filesystem={' + denyRead + '}}';
+  // Connected read-only turns have no writable folder or network. Only a local preview can opt in.
+  const previewNetwork = previewHost ? "network={enabled=true}," : "";
+  const readOnlyProfile = 'permissions.context_runner_read={extends=":read-only",' + previewNetwork + 'filesystem={' + denyRead + '}}';
   // One inline table switches each server off. A dotted key cannot name a server whose name holds a dot, and an empty
   // table changes nothing, because Codex merges an override into the servers it already has.
   const servers = readOnly && mcpServers.length
@@ -373,7 +385,7 @@ export async function runTurn(options: TurnOptions): Promise<void> {
     ? await codexMcpServers(options.binary, options.cwd, options.path, options.signal) : [];
   const { args, expected } = launchArgs(
     options.kind, options.cwd, options.sessionId, options.fullAccess, options.stateRoot, options.startOptions, options.gitDirs,
-    options.readOnly, mcpServers,
+    options.readOnly, mcpServers, process.platform, options.previewHost,
   );
   options.signal.throwIfAborted();
   let observed = false;

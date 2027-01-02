@@ -41,7 +41,7 @@ function addVerification() {
     const scripts = pkg.scripts ??= {};
     if (typeof scripts !== "object" || Array.isArray(scripts)) throw new Error("Invalid scripts");
     if (Object.hasOwn(scripts, "verify:task")) return false;
-    const checks = ["build", "typecheck", "test"].filter(name => typeof scripts[name] === "string");
+    const checks = ["build", "typecheck", "render", "test"].filter(name => typeof scripts[name] === "string");
     scripts["verify:task"] = checks.map(name => "npm run " + name).join(" && ") || "node --test";
     const temp = ".factory-" + randomUUID();
     writeFileSync(temp, format(pkg), { flag: "wx", mode: stat.mode });

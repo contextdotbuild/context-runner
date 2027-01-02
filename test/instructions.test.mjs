@@ -136,3 +136,45 @@ test("count each standalone chunk and each repository file separately at both ce
     else assert.doesNotThrow(verify);
   }
 });
+
+test("a detached worker refuses a signed same-target bundle for another reader before materialization", async t => {
+  const { Runner } = await import("../dist/runner.js");
+  const { saveConfig, statePaths } = await import("../dist/state.js");
+  const { binaries, command, readTape, until } = await import("./helpers.mjs");
+  const root = await temporary(t);
+  const paths = statePaths(join(root, "state"));
+  const shim = await binaries(root);
+  await privateDirectory(paths.spool, true);
+  await privateDirectory(join(paths.root, "secrets"), true);
+  const target = { path: root, id: "checkout", git: false, name: "fixture" };
+  const instructions = {
+    bundle: join(root, "signed"), trustFile: join(paths.root, "secrets", "trust.json"),
+    context: { firmId: scope.firmId, audienceId: scope.audienceId, role: scope.role },
+  };
+  await writeAtomic(instructions.trustFile, JSON.stringify(trust));
+  await writeAtomic(instructions.bundle, JSON.stringify(bundle()));
+  await saveConfig(paths, { id: "1234567890abcdef0123", name: "fixture", kind: "codex",
+    path: shim.path, projects: [target], fullAccess: false, instructions });
+  const journal = new Journal(paths.journal);
+  const pending = [];
+  const runner = new Runner(paths, journal, {
+    async sync({ claimLimit }) {
+      return { connectionId: "test", disabledTargetIds: [], commands: pending.splice(0, claimLimit) };
+    },
+    async report() {},
+  });
+  t.after(async () => { await runner.stop("shutdown"); journal.close(); });
+  async function run(user) {
+    const task = command(target.id, { softwareTargetId: scope.softwareTargetId,
+      softwareGrantUserId: user, softwareGrantRevision: 1 });
+    pending.push(task);
+    await runner.tick(AbortSignal.timeout(8000));
+    return until(() => journal.reports().map(item => item.report)
+      .find(r => r.outboxId === task.outboxId && ["idle", "failed"].includes(r.status)));
+  }
+  assert.match((await run("another")).summary, /scope/);
+  assert.deepEqual(await readTape(shim.tape), []);
+  await assert.rejects(readdir(join(paths.root, "instructions")), { code: "ENOENT" });
+  assert.equal((await run(scope.userId)).status, "idle");
+  assert.equal((await readTape(shim.tape)).length, 1);
+});

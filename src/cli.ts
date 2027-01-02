@@ -26,19 +26,20 @@ import { releaseRepository } from "./updater.js";
 const line = `npx --yes github:${releaseRepository}`;
 const usage = `Run Factory locally or connect a project to Context.
 
-  factory recover --bundle <signed-mirror>
   factory init
   factory craft list | show <name> | sync
   factory depth [--base <ref>] [--depth <tier>]
   factory verify [--base <ref>] [--depth <tier>]
   factory review [--provider <cli>...] [--preview <url>] [--base <ref>]
+  factory mcp
+
   Tiers: instant, standard, verified, critical
   Providers: codex, claude, gemini, agy, acp:<command>
-  factory mcp
 
   factory connect <claude|codex> [--project <dir>...] [--name <label>]
                          [--url <mcp-runner-url> | --staging] [--full-access | --yolo]
-                         [--build-depth quick_change|verified_build] [--harness <id-or-json>...]
+                         [--build-depth <tier>|quick_change|verified_build] [--harness <id-or-json>...]
+  factory recover --bundle <signed-mirror>
   factory canary [<version> <pid> <challenge>]
   factory enable <version> <pid>
   factory toolkit

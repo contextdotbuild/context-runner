@@ -1,4 +1,4 @@
-import { constants, closeSync, fstatSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { constants, closeSync, lstatSync, fstatSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { raise, tiers, type Tier } from "./profile.js";
@@ -64,7 +64,9 @@ export function loadConfig(task: unknown = {}) {
 
 export function replaceText(path: string, text: string) {
   const temp = path + "." + randomUUID();
-  writeFileSync(temp, text, { flag: "wx", mode: 0o600 });
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (info && !info.isFile()) throw new RunnerError("Expected a regular file: " + path);
+  writeFileSync(temp, text, { flag: "wx", mode: info ? info.mode & 0o777 : 0o644 });
   renameSync(temp, path);
 }
 

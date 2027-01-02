@@ -596,7 +596,9 @@ test("pending failures from old workers block only the matching execution and re
   const failed = randomUUID();
   const completed = randomUUID();
   for (const id of [failed, completed]) {
-    journal.finish(start(id), id, { status: "failed", receipt: { actualAdapter: "cli" } }, "idle");
+    // Recovery from a spool has no execution receipt. A detached worker includes one.
+    const receipt = id === failed ? undefined : { actualAdapter: "cli" };
+    journal.finish(start(id), id, { status: "failed", receipt }, "idle");
   }
   const summary = "first \\\n  second";
   journal.patch(completed, { output: summary });

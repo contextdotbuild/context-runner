@@ -281,12 +281,16 @@ export class Journal extends SessionStore {
     const rows = this.reports();
     for (const row of rows) {
       const { report, seq } = row;
-      if (report.status !== "failed" || report.receipt?.actualAdapter !== "cli" || report.resumable !== undefined) continue;
+      if (report.status !== "failed" || report.resumable !== undefined) continue;
       const id = report.externalThreadId;
-      row.report = redactFailure({ ...report, resumable: false });
       this.transaction(() => {
+        const latest = id && this.latestExecution(id);
+        const matches = latest && latest.status === "failed" && latest.outboxId === report.outboxId;
+        // Recovered CLI output has no receipt. Refusals before execution must not block a session.
+        if (report.receipt ? report.receipt.actualAdapter !== "cli" : !matches) return;
+        row.report = redactFailure({ ...report, resumable: false });
         this.db.prepare("UPDATE reports SET payload = ? WHERE seq = ?").run(JSON.stringify(row.report), seq);
-        if (id && this.latestExecution(id)?.outboxId === report.outboxId) {
+        if (id && matches) {
           this.db.prepare("UPDATE sessions SET state = 'blocked' WHERE id = ? AND state = 'idle'").run(id);
         }
       });

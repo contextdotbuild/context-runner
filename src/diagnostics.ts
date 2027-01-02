@@ -42,7 +42,8 @@ const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_p
 export function stripDiagnosticControls(text: string) {
   return stripVTControlCharacters(text)
     // Older summaries could lose ESC and mask only the first word of a colored, quoted value.
-    .replace(/\[redacted\][ \t]+[^\r\n]*?["']\[[0-9;:]*m/gu, "[redacted]")
+    // Stop at the next marker so a line of masked fields is scanned only once.
+    .replace(/\[redacted\][ \t](?:(?!\[redacted\])[^\r\n])*?["']\[[0-9;:]*m/gu, "[redacted]")
     // Old queued summaries may already have lost the ESC byte of a color sequence.
     .replace(/\[[0-9;:]+m(?!s?\])/gu, "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "")
@@ -55,7 +56,8 @@ export function redactDiagnostic(text: string) {
     // credential prefix so the same quoted/unquoted value parser consumes it.
     .replace(/\[redacted\](?=\\\n)/gu, "--password ")
     .replace(beforeCredential, "\n")
-    .replace(/(?<=\w)-\\?\n[ \t]*(?=\w)/gu, "-")
+    // Reassemble split option names without appending a new sentence to a header value.
+    .replace(/(--[a-z]+)-\\?\n[ \t]*(?=\w)/giu, "$1-")
     // A shell removes the backslash and newline, not the next argument's indentation.
     .replace(/\\\n/gu, "");
   return redactContent(normalized);

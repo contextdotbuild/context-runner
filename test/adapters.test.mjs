@@ -344,3 +344,10 @@ test("fallback diagnostics suppress raw records and never keep a partial oversiz
     assert.equal(decode(kind, "Please run /login\n" + "a ".repeat(5000) + "FixtureMarker\nignored"), "Please run /login");
   }
 });
+
+test("masking a line of repeated placeholders keeps the next recovery sentence", () => {
+  const repeated = "[redacted] ".repeat(8000);
+  const login = "Not logged in · Please run /login";
+  const error = new RunnerError(repeated + "Authorization: Bearer FixtureMarker-\n" + login);
+  assert.equal(error.message, repeated + "[redacted]\n" + login);
+});

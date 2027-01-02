@@ -85,13 +85,17 @@ export async function liveRead(
           reasoningLevel: t.options?.reasoningLevel,
         },
       };
-      if (sections.has("output") || sections.has("summary")) {
+      const showOutput = sections.has("output") || sections.has("summary");
+      const events = showOutput || sections.has("timeline") || sections.has("outline") ? journal.timeline(s.id) : [];
+      if (showOutput) {
         const output = t.output ?? "";
-        result.output = { text: redactDiagnostic(output, true), truncated: output.length === 32000 };
+        const last = events.findLast(e => e.status === "idle" || e.status === "pr_opened" || e.status === "failed");
+        const redact = last && last.status !== "failed" ? redactContent : redactDiagnostic;
+        result.output = { text: redact(output), truncated: output.length === 32000 };
       }
       if (sections.has("timeline") || sections.has("outline")) {
         // Older workers could persist partially normalized failures.
-        const timeline = journal.timeline(s.id).map(e => ({
+        const timeline = events.map(e => ({
           seq: e.seq, status: e.status, at: e.at,
           summary: e.status === "failed" && typeof e.summary === "string" ? redactDiagnostic(e.summary) : e.summary,
         }));

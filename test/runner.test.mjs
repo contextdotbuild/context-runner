@@ -347,7 +347,8 @@ test("a failed report bypassing the decoder is masked at the journal boundary", 
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const db = new DatabaseSync(paths.journal);
   try {
-    const legacy = { ...report, ...raw, summary: raw.summary.replaceAll("\x1b", "") };
+    const legacy = { ...report, ...raw, summary: raw.summary.replaceAll("\x1b", ""),
+      fullReport: "[redacted]\n[redacted]\\\n  'fixtureToken extra'\nPlease run /login" };
     db.prepare("UPDATE reports SET payload = ? WHERE seq = ?").run(JSON.stringify(legacy), seq);
   } finally { db.close(); }
   state.blockedReports = true;
@@ -549,7 +550,7 @@ test("recovered failures and legacy session reads mask credentials before return
   checkMasked(report.summary);
   checkMasked(journal.timeline(id).at(-1).summary);
 
-  const legacy = message.replaceAll("\x1b", "");
+  const legacy = message.replaceAll("\x1b", "") + "\n[redacted]\\\n  FixtureMarker";
   journal.patch(id, { output: legacy });
   const db = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(paths.journal);
   try {
@@ -567,7 +568,7 @@ test("successful session output and timeline keep shell commands on their origin
   const { journal, target, paths } = await fixture(t);
   const claim = journal.begin(command(target.id));
   const id = randomUUID();
-  const summary = "first \\\n  second\nthird-\nfourth";
+  const summary = "first \\\n  second\nthird-\nfourth\n" + "a".repeat(18) + "\\\n" + "b".repeat(18);
   journal.attach(claim, id, target.path, "Test", false);
   journal.patch(id, { output: summary });
   journal.finish(claim, id, { status: "idle", summary }, "idle");

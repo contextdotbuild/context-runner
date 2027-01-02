@@ -5,7 +5,7 @@ import { access, readFile, stat } from "node:fs/promises";
 import { closeSync, constants, openSync, fstatSync, fsyncSync, readSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { normalizeDiagnostic, redactDiagnostic } from "./diagnostics.js";
+import { redactDiagnostic, stripDiagnosticControls } from "./diagnostics.js";
 import { depths, type BuildDepth, type ExecutionMode } from "./profile.js";
 import type { Installed } from "./toolkit.js";
 import { isReasoningLevel, record, RunnerError, type RunnerKind, type Report, type StartOptions } from "./protocol.js";
@@ -58,13 +58,12 @@ export function redactFailure<T extends Outcome>(outcome: T): T {
 
 /** Plain-text CLI diagnostic from stderr or non-JSON stdout when a CLI exits without a structured result. */
 function diagnosticText(text: string): string | undefined {
-  // A raw stdout fallback may contain the entire structured-output buffer.
-  const complete = text.length <= maxDiagnosticInput ? text : text.slice(0, text.lastIndexOf("\n", maxDiagnosticInput) + 1);
-  const plain = normalizeDiagnostic(complete).trim();
-  if (!plain) return;
-  // Keep raw records and truncated JSON out of the diagnostic.
-  if ((plain.startsWith("{") || plain.startsWith("[")) && parseJson(plain)) return;
-  if (/^[ \t]*(?:\{|\[)\s*["{]/mu.test(plain)) return;
+  // Detect records on their physical lines, before continuation joining or masking can change JSON.
+  const original = stripDiagnosticControls(text).trim();
+  if (!original) return;
+  if ((original.startsWith("{") || original.startsWith("[")) && parseJson(original)) return;
+  if (/^[ \t]*(?:\{|\[)\s*["{]/mu.test(original)) return;
+  const plain = original.length <= maxDiagnosticInput ? original : original.slice(0, original.lastIndexOf("\n", maxDiagnosticInput) + 1);
   const masked = redactDiagnostic(plain.replace(/^[ \t]*at[ \t]+\S+.*$/gmu, ""));
   const cleaned = redactDiagnostic(masked.replace(/\s+/g, " ").trim());
   if (!cleaned) return undefined;

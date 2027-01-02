@@ -12,6 +12,7 @@ export const witnesses = [
   ["wrapped-key", "X-Api-\nKey: FixtureMarker"],
 ];
 const additional = [
+  "curl\\\n  --password FixtureMarker", "curl\\\r\n\t--token FixtureMarker",
   "--token \\\r\n  FixtureMarker", "--secret \\\n\tFixtureMarker",
   "--password \x1b[31mFixtureMarker\x1b[0m", "\x1b[1m--api-key\x1b[0m=FixtureMarker",
   "Authorization:\n  Bearer FixtureMarker", "Cookie: first=x;\n second=FixtureMarker",

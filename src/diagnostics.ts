@@ -37,21 +37,23 @@ function redactFields(text: string) {
 
 const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_pat_\w+|xox[baprs]-[\w-]+|AIza[\w-]{20,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/gu;
 
-export function normalizeDiagnostic(text: string) {
+export function stripDiagnosticControls(text: string) {
   return stripVTControlCharacters(text)
     // Old queued summaries may already have lost the ESC byte of a color sequence.
     .replace(/\[[0-9;:]+m/gu, "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "")
-    .replace(/\\\r?\n[ \t]*/gu, "")
-    .replace(/(?<=\w)-\r?\n[ \t]*/gu, "-")
     .replace(/\r\n?/gu, "\n");
 }
 
-export function redactDiagnostic(text: string, preserveFormatting = false) {
-  const normalized = normalizeDiagnostic(text);
-  const masked = redactContent(normalized);
-  // Legacy session output can contain either a failure or a successful reply.
-  return preserveFormatting && masked === normalized ? redactContent(text) : masked;
+export function redactDiagnostic(text: string) {
+  const normalized = stripDiagnosticControls(text)
+    // Older reports masked the option but left its continued value. Restore a
+    // credential prefix so the same quoted/unquoted value parser consumes it.
+    .replace(/\[redacted\](?=\\\n)/gu, "--password ")
+    // A shell removes the backslash and newline, not the next argument's indentation.
+    .replace(/\\\n/gu, "")
+    .replace(/(?<=\w)-\n[ \t]*(?=\w)/gu, "-");
+  return redactContent(normalized);
 }
 
 // Source patches, prompts and completed work must keep their original line boundaries.

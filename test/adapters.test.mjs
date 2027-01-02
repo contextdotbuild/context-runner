@@ -337,6 +337,8 @@ test("fallback diagnostics suppress raw records and never keep a partial oversiz
   }
   const raw = JSON.stringify({ token: "FixtureMarker", detail: "metadata" });
   assert.equal(decode("codex", JSON.stringify({ type: "error", message: raw })), undefined);
+  assert.equal(decode("claude_code", "Work directory C:\\project\\\n" + raw), undefined);
+  assert.equal(decode("claude_code", JSON.stringify(Array(3000).fill(1), null, 2)), undefined);
   for (const kind of ["codex", "claude_code"]) {
     assert.equal(decode(kind, "Please run /login\n" + "a ".repeat(5000) + "FixtureMarker\nignored"), "Please run /login");
   }

@@ -46,17 +46,26 @@ function redactLegacyQuotes(text: string) {
   let result = "";
   let offset = 0;
   let start: number | undefined;
-  for (const match of text.matchAll(/\[redacted\](?=[ \t])|["']\[[0-9;:]*m|[\r\n\u2028\u2029]/gu)) {
+  let end: number | undefined;
+  const flush = () => {
+    if (start !== undefined && end !== undefined) {
+      result += text.slice(offset, start) + "[redacted]";
+      offset = end;
+    }
+    start = end = undefined;
+  };
+  for (const match of text.matchAll(/\[redacted\](?=[ \t])|["']\[[0-9;:]*m|[\r\n]/gu)) {
     if (match[0] === "[redacted]") {
+      if (end !== undefined) flush();
       start ??= match.index;
-    } else {
-      if (start !== undefined && match[0].length > 1) {
-        result += text.slice(offset, start) + "[redacted]";
-        offset = match.index + match[0].length;
-      }
-      start = undefined;
+    } else if (match[0].length === 1) {
+      flush();
+    } else if (start !== undefined) {
+      // Nested formatting can close before the outer value. Keep the last terminator.
+      end = match.index + match[0].length;
     }
   }
+  flush();
   return result + text.slice(offset);
 }
 

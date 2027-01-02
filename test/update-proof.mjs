@@ -1,7 +1,7 @@
 // The proof for real launchd and systemd. CI runs it on Linux on our own runner (the macOS leg needs a Mac runner of ours), never on a person's computer:
 // install the runner from an old release tag, start a task, run the update a person pastes, and check that
 // the background service runs the new version on the same connection without cutting the task off.
-//   PROOF_FROM=github:contextdotbuild/context-runner#v0.1.0 PROOF_TO=github:contextdotbuild/context-runner#<branch> node --test test/update-proof.mjs
+//   PROOF_FROM=github:contextdotbuild/factory#v0.1.0 PROOF_TO=github:contextdotbuild/factory#<branch> node --test test/update-proof.mjs
 // npm cannot run a GitHub package pinned to a bare commit, so PROOF_TO names a branch or tag, as people and self-update do.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -55,8 +55,8 @@ test("the background service moves from an old release to this one on the same c
     await rm(root, { recursive: true, force: true });
   });
   const work = join(root, "Code", "work");
-  const mobile = await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git");
-  await repo(join(work, "accrue-api"), "https://github.com/rockets-hq/accrue-api.git");
+  const mobile = await repo(join(work, "sample-mobile"), "git@github.com:sample-lab/sample-mobile.git");
+  await repo(join(work, "sample-api"), "https://github.com/sample-lab/sample-api.git");
   const shim = await binaries(root);
   const { state, url } = await mock(t);
   env = { ...process.env, PATH: shim.path };
@@ -108,7 +108,7 @@ test("the background service moves from an old release to this one on the same c
     ? (await exec("/bin/launchctl", ["print", `gui/${uid}/${label}`])).stdout
     : (await exec("ps", ["-o", "args=", "-p", String(after.pid)])).stdout;
   assert.match(command_line, /launch\.mjs/);
-  await until(() => state.syncs.at(-1).workspaces.some(item => item.description === "GitHub repository rockets-hq/accrue-api"), 30_000);
+  await until(() => state.syncs.at(-1).workspaces.some(item => item.description === "GitHub repository sample-lab/sample-api"), 30_000);
 
   await npx(to, ["disconnect"], env, root);
   const file = process.platform === "darwin" ? join(homedir(), "Library/LaunchAgents", label + ".plist")

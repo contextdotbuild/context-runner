@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "license": "MIT",
+  "estimate": "sum(ceil(UTF8_bytes / 3))",
+  "defaults": {
+    "depth": "instant",
+    "criticalPaths": [],
+    "commands": {},
+    "rules": {
+      "front-door": true,
+      "real-walk": true,
+      "blind-review": true,
+      "reality-probes": true,
+      "semantic-vs-deterministic": true,
+      "bright-line": true,
+      "clean-cutover": true
+    }
+  },
+  "indexTokens": 197,
+  "alwaysOnTokens": 1428,
+  "rules": [
+    {
+      "id": "front-door",
+      "file": "front-door.md",
+      "tier": "instant",
+      "summary": "Describe three jobs and protect ten user rights.",
+      "bytes": 1237,
+      "tokens": 413,
+      "overridable": true
+    },
+    {
+      "id": "real-walk",
+      "file": "real-walk.md",
+      "tier": "standard",
+      "summary": "Exercise the rendered result and clean up test data.",
+      "bytes": 958,
+      "tokens": 320,
+      "overridable": true
+    },
+    {
+      "id": "blind-review",
+      "file": "blind-review.md",
+      "tier": "verified",
+      "summary": "Separate code review from a blind use test.",
+      "bytes": 1125,
+      "tokens": 375,
+      "overridable": false
+    },
+    {
+      "id": "reality-probes",
+      "file": "probes/reality-probes.md",
+      "tier": "verified",
+      "summary": "Challenge the evidence with twelve failure classes.",
+      "bytes": 1312,
+      "tokens": 438,
+      "overridable": true
+    },
+    {
+      "id": "semantic-vs-deterministic",
+      "file": "semantic-vs-deterministic.md",
+      "tier": "standard",
+      "summary": "Separate typed judgments from deterministic safeguards.",
+      "bytes": 787,
+      "tokens": 263,
+      "overridable": false
+    },
+    {
+      "id": "bright-line",
+      "file": "bright-line.md",
+      "tier": "instant",
+      "summary": "Make reversible calls and report gaps.",
+      "bytes": 686,
+      "tokens": 229,
+      "overridable": true
+    },
+    {
+      "id": "clean-cutover",
+      "file": "clean-cutover.md",
+      "tier": "instant",
+      "summary": "Migrate callers and protect secrets.",
+      "bytes": 609,
+      "tokens": 203,
+      "overridable": false
+    }
+  ]
+}

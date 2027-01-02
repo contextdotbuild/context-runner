@@ -25,7 +25,7 @@ const wave = z.strictObject({
 });
 const run = z.strictObject({
   waves: z.array(wave).min(1).max(10),
-  expectations: z.boolean(), build: z.boolean(), tests: z.boolean(), safety: z.boolean(), uiTaste: z.boolean(),
+  expectations: z.boolean(), build: z.boolean(), typecheck: z.boolean(), renders: z.int().nonnegative(), tests: z.boolean(), safety: z.boolean(), uiTaste: z.boolean(),
   chargedCredits: z.int().min(0).max(1_000_000_000).optional(),
 });
 export const holdoutSchema = z.strictObject({
@@ -53,7 +53,7 @@ function scoreRun(run: Task[Mix], mix: Mix, seen: Set<string>) {
   }
   const final = run.waves.at(-1)!.rounds.at(-1)!;
   const accepted = run.safety && run.uiTaste && verifyBuild("verified_build", {
-    expectations: run.expectations, build: run.build, tests: run.tests,
+    expectations: run.expectations, build: run.build, typecheck: run.typecheck, renders: run.renders, tests: run.tests,
     repairWaves: run.waves.length - 1, rounds: [final],
   });
   const credits = run.chargedCredits ?? Math.ceil(cost / upstreamMicros);

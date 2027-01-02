@@ -1,16 +1,17 @@
+import { instructionContext, type InstructionScope } from "./instructions.js";
 import { harnessSchema, type Harness } from "./session.js";
-import type { BuildDepth, ExecutionMode } from "./profile.js";
+import { isDepth, type BuildDepth, type ExecutionMode } from "./profile.js";
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { bounded, record, RunnerError, type RunnerKind } from "./protocol.js";
 import { privateDirectory, readPrivate, Secrets, writeAtomic } from "./secrets.js";
-import type { Project } from "./projects.js";
+import type { Project, Repository } from "./projects.js";
 
 export type Config = {
   id: string;
   kind: RunnerKind;
   harnesses?: Harness[];
-  instructions?: { bundle: string; trustFile: string };
+  instructions?: { bundle: string; trustFile: string; context: Pick<InstructionScope, "firmId" | "audienceId" | "role"> };
   name: string;
   path: string;
   fullAccess: boolean;
@@ -18,7 +19,7 @@ export type Config = {
   buildDepth?: BuildDepth;
   projects: Project[];
   /** Projects the person stopped sharing. Discovery and updates never share them again. */
-  removed?: { path: string; repo?: string }[];
+  removed?: Repository[];
   /** Absent means on. */
   autoUpdate?: boolean;
   disconnecting?: true;
@@ -44,9 +45,10 @@ export async function readConfig(paths: Paths): Promise<Config | undefined> {
   if (typeof config.id !== "string" || !/^[0-9a-f]{20}$/.test(config.id) ||
       (config.kind !== "codex" && config.kind !== "claude_code") ||
       (config.harnesses !== undefined && !harnessSchema.array().min(1).max(32).safeParse(config.harnesses).success) ||
-      (config.instructions !== undefined && (!bounded(record(config.instructions).bundle,4096) || !bounded(record(config.instructions).trustFile,4096))) ||
+      (config.instructions !== undefined && (!instructionContext.safeParse(record(config.instructions).context).success ||
+        !bounded(record(config.instructions).bundle,4096) || !bounded(record(config.instructions).trustFile,4096))) ||
       !bounded(config.name) || typeof config.path !== "string" || typeof config.fullAccess !== "boolean" ||
-      (config.buildDepth !== undefined && config.buildDepth !== "quick_change" && config.buildDepth !== "verified_build") ||
+      (config.buildDepth !== undefined && !isDepth(config.buildDepth)) ||
       (config.executionMode !== undefined && !(config.fullAccess
         ? config.executionMode === "local_yolo" || config.executionMode === "sandbox_yolo"
         : config.executionMode === "local_workspace")) ||

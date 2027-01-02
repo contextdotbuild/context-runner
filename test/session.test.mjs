@@ -66,7 +66,7 @@ test("authority is complete, sticky on disk, revision-bound and checked on fallb
     /excluded/,
   );
   const evidence = {
-    build: true,
+    build: true, typecheck: true, renders: 1,
     tests: true,
     expectations: true,
     repairWaves: 0,

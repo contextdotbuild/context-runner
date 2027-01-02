@@ -3,7 +3,7 @@ import { workFacts, type WorkFacts } from "./checkpoint.js";
 import { authorityOf, grant, type Authority, type Grant } from "./authority.js";
 import { controls, settings, threadCommand, readRequest, type Interaction, type ReadRequest, type Settings } from "./controls.js";
 import type { ExecutionReceipt } from "./session.js";
-import type { BuildDepth } from "./profile.js";
+import { isDepth, type BuildDepth } from "./profile.js";
 export const version = 1;
 export const targetLimit = 100;
 export const threadLimit = 50;
@@ -109,7 +109,7 @@ function parseStartOptions(value: unknown): StartOptions {
       Object.keys(value).some(k => !["executionMode","providerId","profile","model","serviceTier","reasoningLevel","baseBranch","buildDepth"].includes(k))) {
     throw new RunnerOptionInvalid("Unsupported coding execution options.");
   }
-  if (buildDepth !== undefined && buildDepth !== "quick_change" && buildDepth !== "verified_build") {
+  if (buildDepth !== undefined && !isDepth(buildDepth)) {
     throw new RunnerOptionInvalid("Context returned an unsupported build depth.");
   }
   if (model !== undefined && (typeof model !== "string" || !modelPattern.test(model))) {

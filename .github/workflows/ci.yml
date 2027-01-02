@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 
-# Every job runs on our own runner, never a GitHub-hosted one (Timi, 11 Dec 2026). This repository is
+# Every job runs on our own runner, never a GitHub-hosted one. This repository is
 # public, so a pull request from a fork never runs on it.
 jobs:
   test:
@@ -23,6 +23,7 @@ jobs:
           node-version: 22
       - run: npm ci
       - run: npm run typecheck
+      - run: node scripts/check-public-hygiene.mjs
       - run: npm test
       - name: Check CLI installation from Git and the npm tarball
         run: |
@@ -30,7 +31,7 @@ jobs:
           npm pack --pack-destination "$scratch"
           cd "$scratch"
           npx --yes "git+file://$GITHUB_WORKSPACE" --help
-          npx --yes ./contextbuild-factory-*.tgz --help
+          npx --yes ./contextbuild-factory-*.tgz craft list
 
   # Installs the runner from tag v0.1.0 as a real systemd service, then runs the update a person pastes. The launchd
   # proof needs a Mac runner of our own; none is registered yet.
@@ -51,8 +52,8 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Update a v0.1.0 service to this commit
         env:
-          PROOF_FROM: github:contextdotbuild/context-runner#v0.1.0
-          PROOF_TO: github:contextdotbuild/context-runner#${{ github.head_ref || github.ref_name }}
+          PROOF_FROM: github:contextdotbuild/factory#v0.1.0
+          PROOF_TO: github:contextdotbuild/factory#${{ github.head_ref || github.ref_name }}
         run: node --test --test-reporter=spec test/update-proof.mjs
 
   # Connects this commit's code as a real systemd service, makes its update check due, and checks that it

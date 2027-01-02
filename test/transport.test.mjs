@@ -142,7 +142,7 @@ test("a verified Ubuntu 0775 user-private group is accepted", { skip: process.pl
   const uid = process.getuid();
   const gid = process.getgid();
   const readAccounts = file => Promise.resolve(file === "/etc/passwd"
-    ? `owner:x:${uid}:${gid}:Owner:/home/owner:/bin/sh\n` : `owner:x:${gid}:owner\n`);
+    ? `owner:x:${uid}:${gid}:Owner:/srv/owner:/bin/sh\n` : `owner:x:${gid}:owner\n`);
   const secrets = new Secrets(join(root, "secrets"), readAccounts);
   await secrets.write("synthetic");
   assert.equal(await secrets.read(), "synthetic");
@@ -154,8 +154,8 @@ test("a group-writable path with a shared primary or supplemental group is rejec
   await chmod(root, 0o775);
   const uid = process.getuid();
   const gid = process.getgid();
-  const own = `owner:x:${uid}:${gid}:Owner:/home/owner:/bin/sh\n`;
-  const another = `other:x:${uid + 1}:${gid}:Other:/home/other:/bin/sh\n`;
+  const own = `owner:x:${uid}:${gid}:Owner:/srv/owner:/bin/sh\n`;
+  const another = `other:x:${uid + 1}:${gid}:Other:/srv/other:/bin/sh\n`;
   for (const [users, groups] of [[own + another, `owner:x:${gid}:\n`], [own, `owner:x:${gid}:other\n`]]) {
     const secrets = new Secrets(join(root, "secrets"), file => Promise.resolve(file === "/etc/passwd" ? users : groups));
     await assert.rejects(secrets.write("synthetic"), /unsafe/);

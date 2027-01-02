@@ -127,6 +127,7 @@ export async function installRelease(paths: Paths) {
   await mkdir(temporary, { mode: 0o700 });
   try {
     await cp(code, join(temporary, "dist"), { recursive: true });
+    await cp(join(code, "..", "craft"), join(temporary, "craft"), { recursive: true });
     await copyRuntime(temporary);
     await writeAtomic(join(temporary, "package.json"), JSON.stringify({ type: "module", version }));
     await writeFile(join(temporary, "pending_verification"), "", { mode: 0o600 });

@@ -1,3 +1,4 @@
+import { localText, replaceText } from "./craft.js";
 import { constants, closeSync, fstatSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { depths } from "./profile.js";
@@ -40,7 +41,7 @@ function addVerification() {
     const scripts = pkg.scripts ??= {};
     if (typeof scripts !== "object" || Array.isArray(scripts)) throw new Error("Invalid scripts");
     if (Object.hasOwn(scripts, "verify:task")) return false;
-    const checks = ["build", "typecheck", "test"].filter(name => typeof scripts[name] === "string");
+    const checks = ["build", "typecheck", "render", "test"].filter(name => typeof scripts[name] === "string");
     scripts["verify:task"] = checks.map(name => "npm run " + name).join(" && ") || "node --test";
     const temp = ".factory-" + randomUUID();
     writeFileSync(temp, format(pkg), { flag: "wx", mode: stat.mode });
@@ -51,6 +52,10 @@ function addVerification() {
 
 export function initProject() {
   const addedVerification = addVerification();
+  create("factory.json", JSON.stringify({ criticalPaths: [] }, null, 2) + "\n");
+  const ignore = localText(".gitignore") ?? "";
+  if (!ignore.split(/\r?\n/).includes(".factory/"))
+    replaceText(".gitignore", ignore + (ignore && !ignore.endsWith("\n") ? "\n" : "") + ".factory/\n");
   const addedExpectations = create("EXPECTATIONS.md", expectations);
   return { addedVerification, addedExpectations, verify: "npm run verify:task", review: depths.verified_build };
 }

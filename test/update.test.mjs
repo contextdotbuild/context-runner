@@ -39,6 +39,7 @@ async function build(tag) {
 async function later(next) {
   const folder = join(builds, "v" + next);
   await cp(join(repository, "dist"), join(folder, "dist"), { recursive: true });
+  await cp(join(repository, "craft"), join(folder, "craft"), { recursive: true });
   await copyRuntime(folder);
   await writeFile(join(folder, "package.json"), JSON.stringify({ type: "module", version: next }));
   return join(folder, "dist", "cli.js");
@@ -57,11 +58,11 @@ async function machine(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "context-runner-")));
   const home = join(root, "home");
   const work = join(home, "Code", "work");
-  const mobile = await repo(join(work, "accrue-mobile"), "git@github.com:rockets-hq/accrue-mobile.git");
-  const api = await repo(join(work, "accrue-api"), "https://github.com/rockets-hq/accrue-api.git");
-  await exec("git", ["clone", "-q", api, join(work, "accrue-api-2")]);
-  await git(join(work, "accrue-api-2"), "remote", "set-url", "origin", "git@github.com:rockets-hq/accrue-api.git");
-  await git(api, "worktree", "add", "-q", "--detach", join(work, "accrue-api-fix"));
+  const mobile = await repo(join(work, "sample-mobile"), "git@github.com:sample-lab/sample-mobile.git");
+  const api = await repo(join(work, "sample-api"), "https://github.com/sample-lab/sample-api.git");
+  await exec("git", ["clone", "-q", api, join(work, "sample-api-2")]);
+  await git(join(work, "sample-api-2"), "remote", "set-url", "origin", "git@github.com:sample-lab/sample-api.git");
+  await git(api, "worktree", "add", "-q", "--detach", join(work, "sample-api-fix"));
   const shim = await binaries(root);
   await copyFile(new URL("./fixtures/systemctl.mjs", import.meta.url), join(shim.folder, "systemctl"));
   await chmod(join(shim.folder, "systemctl"), 0o700);
@@ -110,7 +111,7 @@ for (const tag of ["v0.1.0", "v0.1.1"]) {
       await until(() => m.state.reports.find(report => report.outboxId === task.outboxId && report.status === "running"));
       const updated = await m.invoke(cli, ["update"]);
       assert.match(updated.stdout, new RegExp(`A coding task is running\\. The runner moves to version ${version.replaceAll(".", "\\.")} when it finishes`));
-      assert.match(updated.stdout, /GitHub repository rockets-hq\/accrue-api/);
+      assert.match(updated.stdout, /GitHub repository sample-lab\/sample-api/);
       assert.match(updated.stdout, /remove-project <folder>/);
       assert.doesNotMatch(updated.stdout, /\u2014/);
 
@@ -127,8 +128,8 @@ for (const tag of ["v0.1.0", "v0.1.1"]) {
       // One entry per repository, named by GitHub, after the new release checks in.
       await until(() => m.shared().length === 2 && m.shared().every(item => item.description));
       assert.deepEqual(m.shared().map(item => [item.name, item.description]).sort(), [
-        ["accrue-api", "GitHub repository rockets-hq/accrue-api"],
-        ["accrue-mobile", "GitHub repository rockets-hq/accrue-mobile"],
+        ["sample-api", "GitHub repository sample-lab/sample-api"],
+        ["sample-mobile", "GitHub repository sample-lab/sample-mobile"],
       ]);
       assert.deepEqual(Object.keys(m.shared()[0]).sort(), ["description", "id", "name"]);
 
@@ -139,7 +140,7 @@ for (const tag of ["v0.1.0", "v0.1.1"]) {
       await until(() => m.shared().length === 1);
       await m.wake(name);
       await until(() => m.state.syncs.length > 3 && m.shared().length === 1);
-      assert.equal(m.shared()[0].name, "accrue-mobile");
+      assert.equal(m.shared()[0].name, "sample-mobile");
       assert.equal(m.state.clients.size, registrations);
     });
 }
@@ -154,7 +155,7 @@ test("connect on a connected machine updates it in place, and the replacement in
     const registrations = m.state.clients.size;
 
     // Running connect again from a project keeps the sign-in, updates and shares that project.
-    const outside = await repo(join(m.root, "elsewhere", "billing"), "git@github.com:rockets-hq/billing.git");
+    const outside = await repo(join(m.root, "elsewhere", "billing"), "git@github.com:sample-lab/billing.git");
     const reconnected = await m.invoke(cli, ["connect", "claude", "--url", m.url], outside);
     assert.match(reconnected.stdout, /checked in with Context/);
     assert.equal(m.state.clients.size, registrations);

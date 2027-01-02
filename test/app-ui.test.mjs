@@ -8,8 +8,8 @@ import { themeSource } from "../scripts/sync-app-theme.mjs";
 
 test("the checked-in theme sheet matches the Back Office source and includes both modes for every palette", () => {
   const snapshot = readFileSync(new URL("../src/app-theme.ts", import.meta.url), "utf8");
-  const repo = process.env.CONTEXT_THEME_SOURCE ?? "/home/bo/Code/backoffice";
-  if (existsSync(repo)) {
+  const repo = process.env.CONTEXT_THEME_SOURCE;
+  if (repo && existsSync(repo)) {
     const pinned = snapshot.match(/Back Office ([a-f0-9]{40})/)[1];
     assert.equal(snapshot, themeSource(repo, pinned));
   }

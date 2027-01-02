@@ -16,7 +16,7 @@ import { recoverOutput, findBinary, redactDiagnostic, redactFailure } from "./ad
 import { Journal, lock, type Claim, type Session, type StopReason } from "./journal.js";
 import { AccessWithdrawn, McpClient, TargetWithdrawn } from "./mcp.js";
 import { loadConnection } from "./oauth.js";
-import { checkSessionDirectory, workingDirectory, writableGitDirectories, type Project } from "./projects.js";
+import { disabledProjects, checkSessionDirectory, workingDirectory, writableGitDirectories, type Project } from "./projects.js";
 import { readOnlyCommands, RunnerError, threadLimit, version, type Ability, type Command, type Report, type Synced, type Sync } from "./protocol.js";
 import { privateDirectory, removeFile, writeAtomic } from "./secrets.js";
 import { readConfig, type Health, type Paths } from "./state.js";
@@ -165,7 +165,7 @@ export class Runner {
     } as const;
     const preflight = await this.transport.sync({ ...base, claimLimit: 0 }, signal);
     this.journal.bind(preflight.connectionId);
-    const disabled = new Set(preflight.disabledTargetIds);
+    const disabled = disabledProjects(config.projects, preflight.disabledTargetIds);
     for (const turn of this.active) {
       if (disabled.has(turn.target) || !approved.has(turn.target)) turn.controller.abort("withdrawn");
     }
@@ -213,7 +213,7 @@ export class Runner {
     }, signal);
     this.journal.bind(synced.connectionId);
     this.journal.set("online","runner",Date.now());
-    for (const id of synced.disabledTargetIds) disabled.add(id);
+    for (const id of disabledProjects(config.projects, synced.disabledTargetIds)) disabled.add(id);
     for (const turn of this.active) if (disabled.has(turn.target)) turn.controller.abort("withdrawn");
     for (const command of synced.commands) {
       if (command.kind !== "start" || this.pending.size < 4) {

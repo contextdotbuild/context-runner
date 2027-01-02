@@ -1,7 +1,7 @@
 export { Runner, run } from "./runner.js";
 export { Journal, type Lane } from "./journal.js";
 export { runCanary, type CanaryPeer } from "./canary.js";
-export { depths, executionProfile, verifyBuild, type BuildDepth, type ExecutionMode, type ReviewReceipt } from "./profile.js";
+export { quick_change, verified_build, tiers, type Tier, calibrate, depths, executionProfile, verifyBuild, type BuildDepth, type ExecutionMode, type ReviewReceipt } from "./profile.js";
 export { toolkit, probeToolkit } from "./toolkit.js";
 export * from "./app-manifest.js";
 export { scaffoldApp, type ScaffoldOptions } from "./app-scaffold.js";
@@ -15,3 +15,4 @@ export { GatewayAdapter, gatewayEnv } from "./session-gateway.js";
 export * from "./instructions.js";
 export * from "./checkpoint.js";
 export { checkAuthority, type Authority, type Grant } from "./authority.js";
+export { resolveConfig } from "./craft.js";

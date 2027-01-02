@@ -1,6 +1,6 @@
 name: No GitHub-hosted runners
 
-# Every job of ours runs on our own runners (Timi, 11 Dec 2026). This fails a
+# Every job of ours runs on our own runners. This fails a
 # change that names a GitHub-hosted image or a runner that is not ours.
 on:
   pull_request:

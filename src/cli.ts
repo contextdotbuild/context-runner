@@ -14,7 +14,7 @@ import { findBinary, label } from "./adapters.js";
 import { workerPresent } from "./lane.js";
 import { busy, Journal, lock } from "./journal.js";
 import { authorize, loadConnection, production, revoke, runnerEndpoint, staging } from "./oauth.js";
-import { nearby, nearbyLimit, project, pruneWorktrees, type Project } from "./projects.js";
+import { nearby, nearbyLimit, project, restrictedBy, pruneWorktrees, type Project } from "./projects.js";
 import { bounded, RunnerError, targetLimit, type RunnerKind } from "./protocol.js";
 import { compareVersions, healthy, installRelease, packageVersion, readLauncher, releaseVersion } from "./release.js";
 import { run } from "./runner.js";
@@ -26,24 +26,31 @@ import { releaseRepository } from "./updater.js";
 const line = `npx --yes github:${releaseRepository}`;
 const usage = `Run Factory locally or connect a project to Context.
 
-  factory recover --bundle <signed-mirror>
   factory init
+  factory craft list | show <name> | sync
+  factory depth [--base <ref>] [--depth <tier>]
+  factory verify [--base <ref>] [--depth <tier>]
+  factory review [--provider <cli>...] [--preview <url>] [--base <ref>]
   factory mcp
 
-  context-runner connect <claude|codex> [--project <dir>...] [--name <label>]
+  Tiers: instant, standard, verified, critical
+  Providers: codex, claude, gemini, agy, acp:<command>
+
+  factory connect <claude|codex> [--project <dir>...] [--name <label>]
                          [--url <mcp-runner-url> | --staging] [--full-access | --yolo]
-                         [--build-depth quick_change|verified_build] [--harness <id-or-json>...]
-  context-runner canary [<version> <pid> <challenge>]
-  context-runner enable <version> <pid>
-  context-runner toolkit
-  context-runner update
-  context-runner status
-  context-runner add <dir> (alias: add-project)
-  context-runner remove-project <dir>
-  context-runner auto-update <on|off>
-  context-runner logs
-  context-runner run --foreground [--probation | --live]
-  context-runner disconnect
+                         [--build-depth <tier>|quick_change|verified_build] [--harness <id-or-json>...]
+  factory recover --bundle <signed-mirror>
+  factory canary [<version> <pid> <challenge>]
+  factory enable <version> <pid>
+  factory toolkit
+  factory update
+  factory status
+  factory add <dir> (alias: add-project)
+  factory remove-project <dir>
+  factory auto-update <on|off>
+  factory logs
+  factory run --foreground [--probation | --live]
+  factory disconnect
 
 Run any of these with: ${line} <command>`;
 
@@ -162,7 +169,7 @@ async function connect(paths: Paths, args: string[]) {
   const existing = await readConfig(paths);
   if (existing) {
     // Connecting again keeps the sign-in and updates the runner in place.
-    if (existing.disconnecting) throw new RunnerError("Finish removing the runner with context-runner disconnect.");
+    if (existing.disconnecting) throw new RunnerError("Finish removing the runner with factory disconnect.");
     if (existing.kind !== kind && !harnesses) {
       throw new RunnerError(`This computer is connected with ${label(existing.kind)}. Use --harness to register additional providers.`);
     }
@@ -232,20 +239,21 @@ async function checkedIn(paths: Paths, manager: Service, id: string, version: st
 /** Brings the shared projects up to date and adds the repositories beside them. */
 async function share(paths: Paths, config: Config, named: Project[]) {
   const removed = config.removed ?? [];
-  const forgets = (item: Project) => (entry: { path: string; repo?: string }) =>
-    entry.path === item.path || (entry.repo !== undefined && entry.repo === item.repo);
   // Projects shared by release 0.1.x gain the GitHub name Context matches them by.
   config.projects = await Promise.all(config.projects.map(async item => {
     const fresh = await project(item.path).catch(() => undefined);
-    return fresh?.id === item.id ? fresh : item;
+    if (!fresh || fresh.id !== item.id) return item;
+    if (item.repositoryId !== undefined && item.repo !== fresh.repo)
+      throw new RunnerError("A pinned repository changed. Remove the project and approve it again.");
+    return { ...item, ...fresh };
   }));
   for (const item of named) {
     checkProjectScope(paths, item.path);
-    config.removed = (config.removed ?? []).filter(entry => !forgets(item)(entry));
+    if (removed.some(entry => restrictedBy(item, entry))) continue;
     if (!config.projects.some(existing => existing.id === item.id)) config.projects.push(item);
   }
   if (config.projects.length > targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
-  const found = await nearby(config.projects, item => removed.some(forgets(item)) || !separate(paths, item.path));
+  const found = await nearby(config.projects, item => removed.some(entry => restrictedBy(item, entry)) || !separate(paths, item.path));
   const added = found.slice(0, Math.max(0, nearbyLimit - config.projects.length));
   config.projects.push(...added);
   return { added: added.length, left: found.length - added.length };
@@ -378,14 +386,14 @@ async function changeProject(paths: Paths, action: "add-project" | "remove-proje
       }
       if (config.projects.length >= targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
       config.projects.push(selected);
-      config.removed = config.removed?.filter(item => item.path !== selected.path && (!item.repo || item.repo !== selected.repo));
+      // Explicit approval covers this checkout only. Keep exclusions for other copies.
     } else {
       if (!existing) throw new RunnerError("That project is not shared with Context.");
       config.projects = config.projects.filter(item => item.id !== selected.id);
       // Updates and nearby discovery never share it, or another copy of its repository, again.
       const repo = existing.repo ?? selected.repo;
-      config.removed = [...(config.removed ?? []).filter(item => item.path !== existing.path),
-        { path: existing.path, ...(repo ? { repo } : {}) }].slice(-500);
+      config.removed = [...(config.removed ?? []),
+        { path: existing.path, repo, repositoryId: existing.repositoryId }];
     }
     await saveConfig(paths, config);
     await service(paths, config).wake();
@@ -396,14 +404,34 @@ async function changeProject(paths: Paths, action: "add-project" | "remove-proje
 
 async function requiredConfig(paths: Paths) {
   const config = await readConfig(paths);
-  if (!config) throw new RunnerError("Run context-runner connect first.");
-  if (config.disconnecting) throw new RunnerError("Finish removing the runner with context-runner disconnect.");
+  if (!config) throw new RunnerError("Run factory connect first.");
+  if (config.disconnecting) throw new RunnerError("Finish removing the runner with factory disconnect.");
   return config;
 }
 
 async function main([command, ...args]: string[]) {
   if (!command || command === "--help" || command === "-h" || args[0] === "--help") {
     console.log(usage);
+    return;
+  }
+  if (command === "craft") {
+    console.log((await import("./craft.js")).craft(args));
+    return;
+  }
+  if (command === "depth" || command === "verify" || command === "review") {
+    const { values } = parseArgs({ args, options: {
+      base: { type: "string" }, depth: { type: "string" },
+      provider: { type: "string", multiple: true }, preview: { type: "string" },
+    } });
+    const { inspect, verifyLocal } = await import("./depth.js");
+    const result = inspect(values.base, values.depth);
+    if (command === "review") {
+      await (await import("./review.js")).review(result.revision, values.provider, values.preview, controller.signal);
+      return;
+    }
+    if (command === "verify") verifyLocal(result);
+    const { depth, floor, reasons, critical } = result;
+    console.log(JSON.stringify({ depth, floor, reasons, critical }));
     return;
   }
   if (command === "recover") {
@@ -448,7 +476,7 @@ async function main([command, ...args]: string[]) {
     return update(paths, { fromService: values["from-service"] });
   }
   if (command === "auto-update") {
-    if (args.length !== 1 || !["on", "off"].includes(args[0])) throw new RunnerError("Usage: context-runner auto-update <on|off>");
+    if (args.length !== 1 || !["on", "off"].includes(args[0])) throw new RunnerError("Usage: factory auto-update <on|off>");
     return management(paths, async () => {
       const config = await requiredConfig(paths);
       if (args[0] === "off") config.autoUpdate = false;
@@ -459,7 +487,7 @@ async function main([command, ...args]: string[]) {
     });
   }
   if (command === "add" || command === "add-project" || command === "remove-project") {
-    if (args.length !== 1) throw new RunnerError(`Usage: context-runner ${command} <dir>`);
+    if (args.length !== 1) throw new RunnerError(`Usage: factory ${command} <dir>`);
     return changeProject(paths, command === "add" ? "add-project" : command, args[0]);
   }
   if (command === "run" && args[0] === "--foreground" &&
@@ -469,7 +497,7 @@ async function main([command, ...args]: string[]) {
       (paths, version, signal) => control(paths, version, args[1] === "--probation", signal) : undefined);
     return;
   }
-  if (args.length) throw new RunnerError("Run context-runner --help for available commands.");
+  if (args.length) throw new RunnerError("Run factory --help for available commands.");
   if (command === "status") {
     const config = await readConfig(paths);
     if (!config) { console.log("No runner connected."); return; }
@@ -500,12 +528,12 @@ async function main([command, ...args]: string[]) {
       if (result.preserved) console.log(`Worktrees with local changes were kept in ${paths.worktrees}.`);
     });
   }
-  throw new RunnerError("Run context-runner --help for available commands.");
+  throw new RunnerError("Run factory --help for available commands.");
 }
 
 main(process.argv.slice(2)).catch(error => {
   console.error(error instanceof RunnerError ? error.message : error instanceof Error &&
     ["ERR_PARSE_ARGS_UNKNOWN_OPTION", "ERR_PARSE_ARGS_INVALID_OPTION_VALUE"].includes(String((error as NodeJS.ErrnoException).code))
-    ? "Check the command options with context-runner --help." : "Context runner could not complete the command.");
+    ? "Check the command options with factory --help." : "Context runner could not complete the command.");
   process.exitCode = 1;
 });

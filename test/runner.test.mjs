@@ -406,3 +406,33 @@ test("poll rechecks after a simulated suspend and resume before its planned inte
     controller.abort();
   }
 });
+
+test("the supervisor wakes when a worker reports progress after session attach", async t => {
+  const { runner, journal, paths, target } = await fixture(t);
+  const claim = journal.begin(command(target.id));
+  const spool = join(paths.spool, claim.spoolId);
+  const release = lock(spool + ".lock");
+  try {
+    journal.invoke(claim, target.path);
+    journal.register(claim, spool, "quick_change", "local_workspace");
+    await runner.recover();
+    const session = randomUUID();
+    const wake = async () => {
+      const timeout = AbortSignal.timeout(3000);
+      await runner.pulse.wait(12_000, timeout, true);
+      timeout.throwIfAborted();
+    };
+    journal.attach(claim, session, target.path, "Fixture", false);
+    await wake();
+    assert.equal(journal.reports().length, 0);
+    journal.progress(claim, session, { status: "running", turnId: "new" });
+    await wake();
+    assert.equal(journal.reports()[0].report.turnId, "new");
+    journal.progress(claim, session, { status: "waiting_for_input", turnId: "new" });
+    await wake();
+    assert.equal(journal.reports()[1].report.status, "waiting_for_input");
+  } finally {
+    journal.finish(claim, undefined, undefined);
+    release();
+  }
+});

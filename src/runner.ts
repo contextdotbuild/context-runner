@@ -462,10 +462,18 @@ export class Runner {
     const spool = this.spool(claim);
     let stopping = false;
     let attached = false;
+    let lastEvent = 0;
     for (;;) {
       const lane = this.refreshSession(turn);
       if (lane && lane.status !== "running") break;
       if (signal.reason === "upgrade_drain") return;
+      // Session creation can precede turn/start. Wake again when the worker commits
+      // the running report or opens a question on an already attached session.
+      if (turn.session) {
+        const latest = this.journal.latestEvent(turn.session);
+        if (latest !== lastEvent) this.pulse.request();
+        lastEvent = latest;
+      }
       if (lane && signal.aborted && !stopping) {
         this.journal.requestStop(claim.spoolId, signal.reason);
         stopping = true;

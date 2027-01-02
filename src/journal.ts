@@ -241,7 +241,10 @@ export class Journal extends SessionStore {
     });
   }
 
-  progress(claim: Claim, sessionId: string, outcome: Outcome) { this.enqueue(claim,sessionId,outcome); }
+  progress(claim: Claim, sessionId: string, outcome: Outcome) {
+    // A supervisor observing the timeline must also see the corresponding report.
+    this.transaction(() => this.enqueue(claim,sessionId,outcome));
+  }
 
   private enqueue(claim: Claim, sessionId: string | undefined, outcome: Outcome) {
     if (outcome.receipt) this.set("execution",claim.spoolId,outcome.receipt);

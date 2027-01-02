@@ -46,6 +46,7 @@ export class SessionStore {
       CREATE TABLE IF NOT EXISTS grants (target TEXT,user TEXT,revision INTEGER,revoked INTEGER, PRIMARY KEY(target,user));
       CREATE TABLE IF NOT EXISTS queue (id TEXT PRIMARY KEY, session TEXT, command TEXT, due INTEGER, createdAt INTEGER);
       CREATE TABLE IF NOT EXISTS timeline (seq INTEGER PRIMARY KEY, session TEXT, status TEXT, summary TEXT, at INTEGER);
+      CREATE INDEX IF NOT EXISTS timeline_session ON timeline(session,seq);
       CREATE TABLE IF NOT EXISTS budgets (id TEXT PRIMARY KEY, spent INTEGER);
       CREATE TABLE IF NOT EXISTS generations (scope TEXT PRIMARY KEY, generation INTEGER, digest TEXT);
     `);
@@ -144,6 +145,9 @@ export class SessionStore {
       DO UPDATE SET command=excluded.command, due=excluded.due WHERE session=excluded.session`,
         )
         .run(id, session, JSON.stringify(command), due, Date.now());
+  }
+  latestEvent(session: string) {
+    return Number(this.db.prepare("SELECT max(seq) AS latest FROM timeline WHERE session=?").get(session)?.latest ?? 0);
   }
   timeline(session: string) {
     return this.db

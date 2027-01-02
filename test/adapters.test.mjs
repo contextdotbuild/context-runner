@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { test } from "node:test";
 import { findBinary, launchArgs, outputDecoder, runTurn } from "../dist/adapters.js";
+import { RunnerError } from "../dist/protocol.js";
 import { binaries, readTape, temporary, until } from "./helpers.mjs";
 
 const id = "741eff20-e30e-4be2-a6a1-595c92a11931";
@@ -142,7 +143,7 @@ for (const kind of ["claude_code", "codex"]) {
   });
 }
 
-test("diagnostic fallback skips raw records and credentials, respects the text limit and prefers structured errors", () => {
+test("diagnostic fallback skips raw records, masks credentials, respects the text limit and prefers structured errors", () => {
   const decode = (kind, output) => {
     const decoder = outputDecoder(kind, undefined, { session() { assert.fail(); }, result() { assert.fail(); } });
     decoder.push(output);
@@ -150,26 +151,70 @@ test("diagnostic fallback skips raw records and credentials, respects the text l
   };
   assert.equal(decode("claude_code", '{"type":"init","data":"private metadata"}'), undefined);
   assert.equal(decode("claude_code", '{"type":"init","data":"partial'), undefined);
-  assert.equal(decode("claude_code", "Error getting access\nPASSWORD=fixture\nhttps://user:pass@example.test"), "Error getting access");
+  assert.equal(decode("claude_code", "Error getting access\nPASSWORD=fixture\nhttps://user:pass@example.test"),
+    "Error getting access [redacted] https://[redacted]@example.test");
   assert.equal(decode("claude_code", "word ".repeat(300)), "word ".repeat(239) + "word…");
+  assert.equal(decode("claude_code", "claude -p --output-format json"), "claude -p --output-format json");
+  assert.equal(decode("claude_code", "claude -p"), "claude -p");
+  assert.equal(decode("claude_code", "Error:\x00 --pass\x1b[31mword\x1b[0m fixtureValue"), "Error: [redacted]");
+  assert.equal(decode("codex", '{"type":"error","message":"Failed: --password fixture"}\n'), "Failed: [redacted]");
   assert.equal(decode("codex", "plain diagnostic\n"), "plain diagnostic");
   assert.equal(decode("codex", 'warning\n{"type":"error","message":"structured failure"}\n'), "structured failure");
 });
 
-for (const [prompt, message] of [
+test("startup diagnostics mask credentials before whitespace folding, including across stdout chunks", () => {
+  const cases = [
+    ...["password", "passwd", "pass", "token", "access-token", "refresh-token", "auth-token", "api-key",
+      "apikey", "secret", "client-secret", "private-key", "auth", "bearer", "cookie"].flatMap(flag =>
+      [`--${flag} fixtureValue`, `--${flag}="two words"`]),
+    "--password two\\ words", "--password \\\n  fixtureValue", "--token 'two\\' words'",
+    "Cookie: first=one;\n second=two", "X-Api-\nKey: fixtureValue",
+    "X-Api-Key: first --password\nsecond", "Authorization: Bearer first X-Api-Key:\nsecond",
+    "--access-\ntoken fixtureValue", "--cookie a=one; b=two",
+    "-p fixtureValue", "-p=fixtureValue", "--password\n 'two words'", "--auth Bearer fixtureValue",
+    ...["password", "passwd", "secret", "token", "api_key", "apikey", "access_key", "private_key",
+      "client_secret", "auth_token", "bearer", "cookie", "credential", "SERVICE_TOKEN"].flatMap(key =>
+      [`${key} = 'two words'`, `"${key}": "two words"`]),
+    "Bearer fixtureValue", "Basic\n fixtureValue", "credential: Bearer fixtureValue",
+    ...["Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Api-Key", "X-Auth-Token",
+      "X-Access-Token"].map(name => `${name} :\r\n  fixtureValue`),
+    ...["Bearer", "Basic", "Token", "Digest"].map(scheme => `Authorization:\n ${scheme}\nfixtureValue`),
+    'Proxy-Authorization: Digest username="one", response="two"', "Cookie:\n a=one; b=two",
+    '--header "Authorization: Bearer fixtureValue"', "--header='Cookie: a=one; b=two'",
+    "-----BEGIN PRIVATE KEY-----\nfixtureValue\n-----END PRIVATE KEY-----",
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nfixtureValue",
+    "sk-1234567890ab", "sk_live_fixture", "sk_test_fixture", "github_pat_fixture",
+    ...[..."pousr"].map(letter => `gh${letter}_fixture`),
+    ...[..."baprs"].map(letter => `xox${letter}-fixture`),
+    "AIza12345678901234567890", "AKIA1234567890ABCDEF", "eyJ1234567890.abcdefghij.abcdefghij",
+    "https://host.test/path?query=fixtureValue", "A".repeat(32),
+  ];
+  for (const sample of cases) {
+    const decoder = outputDecoder("codex", undefined, { session() { assert.fail(); }, result() { assert.fail(); } });
+    for (const chunk of ("Failed: " + sample).split(/(?<=\n)/)) decoder.push(chunk);
+    assert.equal(decoder.end().failure, "Failed: [redacted]", sample);
+  }
+});
+
+const maskedStartup = "Startup failed: " + "[redacted] ".repeat(5) +
+  "https://[redacted]@example.com/repo http://[redacted]@example.com " + "[redacted] ".repeat(4) + "Check configuration.";
+
+for (const [prompt, message, kind = "claude_code"] of [
+  ["credentials stderr", maskedStartup],
+  ["credentials stdout", maskedStartup],
+  ["credentials stdout", maskedStartup, "codex"],
   ["login failure", "Not logged in · Please run /login"],
-  ["sandbox failure", "Error: sandbox required but unavailable: socat not installed"],
-  ["no result", "Claude Code exited without a structured result (1)."],
+  ["sandbox failure", "Error: sandbox required but unavailable: sandbox is enabled but dependencies are missing: socat not installed · install missing tools (e.g. apt install bubblewrap socat)"],
+  ["no result", "[redacted] [redacted]"],
   ["verbose failure", "Missing dependency"],
 ]) {
-  test("startup diagnostic: " + prompt, async t => {
+  test(kind + " startup diagnostic: " + prompt, async t => {
     const root = await temporary(t);
     const { path } = await binaries(root);
-    const kind = "claude_code";
     await assert.rejects(runTurn({
       kind, binary: await findBinary(kind, path), path, cwd: root, stateRoot: root, spool: join(root, "spool"),
       prompt, fullAccess: false, signal: AbortSignal.timeout(4000), session() {}, result() { assert.fail(); },
-    }), { message });
+    }), { constructor: RunnerError, message });
   });
 }
 

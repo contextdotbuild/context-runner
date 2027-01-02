@@ -38,25 +38,61 @@ const nativeId = (value: unknown): value is string => typeof value === "string" 
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 const prPattern = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/])/u;
 const maxOutput = 4 * 1024 * 1024;
-const maxStderr = 8 * 1024;
+const maxDiagnosticInput = 8 * 1024;
 const maxDiagnostic = 1_200;
-const credentialField = /(?:authorization|cookie|token|password|secret|api[_ -]?key)["']?\s*[:=]|\b(?:bearer|basic)\s+\S+/iu;
-const credentialValue = /:\/\/[^\s/]*@|:\/\/\S*\?|\b(?:sk-|gh[pousr]_|github_pat_)\S+|[A-Za-z0-9_+-]{32,}/u;
+
+// Keep a bare -p print switch, including when another option follows it.
+const secretFlag = /(?<![\w-])(?:--(?:pass(?:word|wd)?|(?:access-|refresh-|auth-)?token|api-?key|secret|client-secret|private-key|auth|bearer|cookie)(?:\s*=\s*|\s+)|-p(?:\s*=\s*|\s+(?![-\s])))/;
+const secretField = /["']?\b\w*(?:password|passwd|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key|bearer|cookie|credential|authorization)["']?\s*[:=]\s*/;
+const headerName = /(?:proxy\s*-\s*)?authorization|(?:set\s*-\s*)?cookie|x\s*-\s*(?:api\s*-\s*key|(?:auth|access)\s*-\s*token)/;
+const header = String.raw`(?:(?:--header|-H)(?:\s*=\s*|\s+))?["']?\b(?:${headerName.source})["']?\s*:\s*`;
+const scheme = /(?:bearer|basic|token|digest)\s+/;
+const credentialPrefix = new RegExp(
+  String.raw`(?:${header}|${secretFlag.source}|${secretField.source})(?:${scheme.source})?|\b(?:bearer|basic)\s+`,
+  "giu",
+);
+const secretValue = /^(?:"(?:[^"\\]|\\[\s\S])*"?|'(?:[^'\\]|\\[\s\S])*'?|(?:\\[^\r\n]|[^\s\\])+)/u;
+
+// Match each prefix before consuming values, so one header cannot swallow the next split flag or header.
+function redactFields(text: string) {
+  let result = "";
+  let offset = 0;
+  for (const match of text.matchAll(credentialPrefix)) {
+    const start = match.index + match[0].length;
+    const rest = text.slice(start);
+    // A header or cookie can contain several values and indented continuation lines.
+    const compound = /:|cookie|digest/iu.test(match[0]) && !/^["']/u.test(rest);
+    const value = compound ? /^[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/u.exec(rest) : secretValue.exec(rest);
+    if (match.index >= offset) result += text.slice(offset, match.index) + "[redacted]";
+    offset = Math.max(offset, start + (value?.[0].length ?? 0));
+  }
+  return result + text.slice(offset);
+}
+
+const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_pat_\w+|xox[baprs]-[\w-]+|AIza[\w-]{20,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/gu;
+
+function redactDiagnostic(text: string) {
+  const masked = text
+    // The capture limit can cut a key off before the end marker.
+    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/giu, "[redacted]")
+    .replace(/(?<![\w+.-])[a-z][\w+.-]*:\/\/\S*\?\S*/giu, "[redacted]")
+    .replace(/:\/\/[^\s/]+@/gu, "://[redacted]@");
+  return redactFields(masked)
+    .replace(knownToken, "[redacted]")
+    // Retain the fallback for opaque values and shorter keys.
+    .replace(/\bsk-\S+|[A-Za-z0-9_+-]{32,}/gu, "[redacted]");
+}
 
 /** Plain-text CLI diagnostic from stderr or non-JSON stdout when a CLI exits without a structured result. */
 function diagnosticText(text: string): string | undefined {
   const plain = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim();
-  if (!plain || /-----BEGIN .*PRIVATE KEY-----/u.test(plain)) return;
+  if (!plain) return;
   // Keep raw records and truncated JSON out of the diagnostic.
   if ((plain.startsWith("{") || plain.startsWith("[")) && parseJson(plain)) return;
   if (/^[ \t]*(?:\{|\[)\s*["{]/mu.test(plain)) return;
-  const cleaned = plain
-    .split(/[\r\n]+/u)
-    .map(line => line.trim())
-    .filter(line => line && !/^at\s+\S+/u.test(line) && !credentialField.test(line) && !credentialValue.test(line))
-    .join(" ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const withoutFrames = plain.slice(0, maxDiagnosticInput).replace(/^[ \t]*at[ \t]+\S+.*$/gmu, "").replace(/\\\r?\n[ \t]*/gu, "");
+  const masked = redactDiagnostic(withoutFrames.replace(/(?<=\w)-\r?\n[ \t]*/gu, "-"));
+  const cleaned = redactDiagnostic(masked.replace(/\s+/g, " ").trim());
   if (!cleaned) return undefined;
   return cleaned.length > maxDiagnostic ? before(cleaned, maxDiagnostic - 1).trimEnd() + "…" : cleaned;
 }
@@ -243,7 +279,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
   let buffer = "";
   let text: string | undefined;
   let failure: string | undefined;
-  let plainFailure: string | undefined;
+  let plainFailure = "";
   function attach(id: unknown) {
     if (!nativeId(id) || (expected && id !== expected) || (observed && id !== observed)) {
       throw new RunnerError("The native CLI did not confirm the expected session.");
@@ -259,7 +295,8 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
     if (finished) return;
     const event = parseJson(line);
     if (!event) {
-      plainFailure ??= diagnosticText(line);
+      // Keep split headers and key blocks together until the diagnostic is sanitized.
+      if (plainFailure.length < maxDiagnosticInput) plainFailure += (line + "\n").slice(0, maxDiagnosticInput - plainFailure.length);
       return;
     }
     if (event.type === "thread.started") attach(event.thread_id);
@@ -300,7 +337,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
     },
     end() {
       if (kind === "codex" && buffer.trim()) event(buffer);
-      if (!finished && !failure) failure = plainFailure ?? diagnosticText(buffer);
+      if (!finished) failure = diagnosticText(failure ?? (kind === "codex" ? plainFailure : buffer));
       return { finished, failure };
     },
   };
@@ -354,11 +391,11 @@ async function supervise(
       cwd: options.cwd, env, stdio: ["pipe", file, "pipe"], detached: ownGroup,
     });
     // Drain the pipe even after the capture limit so a noisy CLI can still exit.
-    const stderr = Buffer.alloc(maxStderr);
+    const stderr = Buffer.alloc(maxDiagnosticInput);
     let stderrBytes = 0;
     child.stderr?.on("error", () => undefined);
     child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBytes < maxStderr) stderrBytes += chunk.copy(stderr, stderrBytes);
+      if (stderrBytes < maxDiagnosticInput) stderrBytes += chunk.copy(stderr, stderrBytes);
     });
     // Descendants can inherit stderr and keep the child's close event waiting indefinitely.
     let drain: NodeJS.Timeout | undefined;

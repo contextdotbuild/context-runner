@@ -171,6 +171,7 @@ export class Runner {
     }
 
     for (const grant of preflight.softwareGrants ?? []) this.journal.rememberGrant(grant);
+    const pendingReports = this.journal.pendingReports();
     await this.reads(preflight,disabled,signal);
     const sessionThreads = this.journal.sessions().filter(session => !this.journal.thread(session.id).archived && !disabled.has(session.targetId) && approved.has(session.targetId))
       .slice(0, threadLimit).map(session => ({
@@ -178,7 +179,7 @@ export class Runner {
         targetName: approved.get(session.targetId)!.name, status: session.state === "running" ? "running" as const : "idle" as const,
         updatedAt: session.updatedAt,
       }));
-    for (const { seq, targetId, report } of this.journal.reports().slice(0, 40)) {
+    for (const { seq, targetId, report } of pendingReports.slice(0, 40)) {
       const current = await readConfig(this.paths);
       if (current?.disconnecting || !current) return;
       if (!targetId || (!disabled.has(targetId) && current.projects.some(project => project.id === targetId))) {

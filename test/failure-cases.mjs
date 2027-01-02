@@ -12,6 +12,8 @@ export const witnesses = [
   ["wrapped-key", "X-Api-\nKey: FixtureMarker"],
 ];
 const additional = [
+  "Work directory C:\\project\\\n--password FixtureMarker", "path\\\nBearer FixtureMarker",
+  "--api-\\\n  key FixtureMarker", "--access-\\\n  token FixtureMarker",
   "curl\\\n  --password FixtureMarker", "curl\\\r\n\t--token FixtureMarker",
   "--token \\\r\n  FixtureMarker", "--secret \\\n\tFixtureMarker",
   "--password \x1b[31mFixtureMarker\x1b[0m", "\x1b[1m--api-key\x1b[0m=FixtureMarker",

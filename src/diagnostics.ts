@@ -11,6 +11,8 @@ const credentialPrefix = new RegExp(
   String.raw`(?:(?<header>${header})|${secretFlag.source}|${secretField.source})(?:${scheme.source})?|\b(?:bearer|basic)\s+`,
   "giu",
 );
+// A trailing path separator in one diagnostic must not hide a credential on the next physical line.
+const beforeCredential = new RegExp(String.raw`\\\n(?=${credentialPrefix.source})`, "giu");
 const secretValue = /^(?:"(?:[^"\\]|\\[\s\S])*"?|'(?:[^'\\]|\\[\s\S])*'?|(?:\\[^\r\n]|[^\s\\])+)/u;
 const headerValue = /^[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*/u;
 // A wrapped cookie can also continue with an unindented name=value pair.
@@ -39,6 +41,8 @@ const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_p
 
 export function stripDiagnosticControls(text: string) {
   return stripVTControlCharacters(text)
+    // Older summaries could lose ESC and mask only the first word of a colored, quoted value.
+    .replace(/\[redacted\][ \t]+[^\r\n]*?["']\[[0-9;:]*m/gu, "[redacted]")
     // Old queued summaries may already have lost the ESC byte of a color sequence.
     .replace(/\[[0-9;:]+m(?!s?\])/gu, "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "")
@@ -50,9 +54,10 @@ export function redactDiagnostic(text: string) {
     // Older reports masked the option but left its continued value. Restore a
     // credential prefix so the same quoted/unquoted value parser consumes it.
     .replace(/\[redacted\](?=\\\n)/gu, "--password ")
+    .replace(beforeCredential, "\n")
+    .replace(/(?<=\w)-\\?\n[ \t]*(?=\w)/gu, "-")
     // A shell removes the backslash and newline, not the next argument's indentation.
-    .replace(/\\\n/gu, "")
-    .replace(/(?<=\w)-\n[ \t]*(?=\w)/gu, "-");
+    .replace(/\\\n/gu, "");
   return redactContent(normalized);
 }
 

@@ -183,10 +183,13 @@ export class Journal extends SessionStore {
       WHERE laneId = ?`).get(id) as Lane | undefined;
   }
 
+  latestExecution(sessionId: string) {
+    return this.db.prepare(`SELECT buildDepth, status, outboxId FROM lanes JOIN claims ON spoolId = laneId
+      WHERE sessionId = ? ORDER BY startedAt DESC, lanes.rowid DESC LIMIT 1`).get(sessionId);
+  }
+
   sessionDepth(sessionId: string) {
-    const lane = this.db.prepare(`SELECT buildDepth FROM lanes JOIN claims ON spoolId = laneId
-      WHERE sessionId = ? ORDER BY startedAt DESC LIMIT 1`).get(sessionId);
-    return lane?.buildDepth as BuildDepth | undefined;
+    return this.latestExecution(sessionId)?.buildDepth as BuildDepth | undefined;
   }
 
   heartbeat(id: string) {
@@ -271,6 +274,24 @@ export class Journal extends SessionStore {
       seq: number; targetId: string; payload: string;
     }[];
     return rows.map(({ seq, targetId, payload }) => ({ seq, targetId, report: JSON.parse(payload) as Report }));
+  }
+
+  // A detached worker from an older version may still finish a turn after upgrade.
+  pendingReports() {
+    const rows = this.reports();
+    for (const row of rows) {
+      const { report, seq } = row;
+      if (report.status !== "failed" || report.receipt?.actualAdapter !== "cli" || report.resumable !== undefined) continue;
+      const id = report.externalThreadId;
+      row.report = redactFailure({ ...report, resumable: false });
+      this.transaction(() => {
+        this.db.prepare("UPDATE reports SET payload = ? WHERE seq = ?").run(JSON.stringify(row.report), seq);
+        if (id && this.latestExecution(id)?.outboxId === report.outboxId) {
+          this.db.prepare("UPDATE sessions SET state = 'blocked' WHERE id = ? AND state = 'idle'").run(id);
+        }
+      });
+    }
+    return rows;
   }
 
   clear(seq: number) { this.db.prepare("DELETE FROM reports WHERE seq = ?").run(seq); }

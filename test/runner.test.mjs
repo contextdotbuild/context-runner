@@ -553,7 +553,7 @@ test("recovered failures and legacy session reads mask credentials before return
   checkMasked(report.summary);
   checkMasked(journal.timeline(id).at(-1).summary);
 
-  const legacy = message.replaceAll("\x1b", "") + "\n[redacted]\\\n  FixtureMarker";
+  const legacy = message.replaceAll("\x1b", "") + "\n[redacted]\\\n  FixtureMarker\n[redacted] FixtureMarker'[0m";
   journal.patch(id, { output: legacy });
   const db = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(paths.journal);
   try {
@@ -582,4 +582,48 @@ test("successful session output and timeline keep shell commands on their origin
   assert.equal(result.output.text, summary);
   assert.equal(result.timeline.items.at(-1).summary, summary);
   assert.equal(result.outline.at(-1).summary, summary);
+});
+
+test("pending failures from old workers block only the matching execution and retry safely", async t => {
+  const { journal, target, runner, state, paths } = await fixture(t);
+  const start = id => {
+    const claim = journal.begin(command(target.id));
+    journal.invoke(claim, target.path);
+    assert.ok(journal.register(claim, join(paths.spool, claim.spoolId), "quick_change", "local_workspace"));
+    journal.attach(claim, id, target.path, "Test", false);
+    return claim;
+  };
+  const failed = randomUUID();
+  const completed = randomUUID();
+  for (const id of [failed, completed]) {
+    journal.finish(start(id), id, { status: "failed", receipt: { actualAdapter: "cli" } }, "idle");
+  }
+  const summary = "first \\\n  second";
+  journal.patch(completed, { output: summary });
+  journal.finish(start(completed), completed, { status: "idle", summary }, "idle");
+  const db = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(paths.journal);
+  try {
+    for (const { report, seq } of journal.reports()) {
+      if (report.status !== "failed") continue;
+      db.prepare("UPDATE reports SET payload = ? WHERE seq = ?")
+        .run(JSON.stringify({ ...report, summary: messageFor("[redacted]\\\n  FixtureMarker") }), seq);
+    }
+  } finally { db.close(); }
+  state.blockedReports = true;
+  await assert.rejects(runner.tick(signal()), /HTTP 503/);
+  assert.equal(journal.session(failed).state, "blocked");
+  assert.equal(journal.session(completed).state, "idle");
+  assert.doesNotMatch(JSON.stringify(journal.reports()), /FixtureMarker/);
+  state.blockedReports = false;
+  await runner.tick(signal());
+  const failures = state.attempts.filter(item => item.status === "failed");
+  assert.equal(failures.length, 3);
+  for (const report of failures) {
+    assert.equal(report.resumable, false);
+    checkMasked(report.summary);
+  }
+  const { result } = await liveRead({
+    kind: "inspect", requestId: "read", externalThreadId: completed, sections: ["output"],
+  }, journal, new Map([[target.id, target]]), paths.worktrees, signal());
+  assert.equal(result.output.text, summary);
 });

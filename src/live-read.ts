@@ -88,7 +88,8 @@ export async function liveRead(
       if (sections.has("output") || sections.has("summary")) {
         // Old output has no classification. Later control events can change the timeline without replacing it.
         const output = t.output ?? "";
-        const redact = t.outputKind === "content" ? redactContent : redactDiagnostic;
+        const content = t.outputKind ? t.outputKind === "content" : journal.latestExecution(s.id)?.status === "completed";
+        const redact = content ? redactContent : redactDiagnostic;
         result.output = { text: redact(output), truncated: output.length === 32000 };
       }
       if (sections.has("timeline") || sections.has("outline")) {

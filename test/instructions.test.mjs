@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createHmac, generateKeyPairSync, sign } from "node:crypto";
+import { join } from "node:path";
+import { readFile, readdir } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { digest, manifestBytes, materializeInstructions, verifyInstructions, Journal } from "../dist/factory.js";
+import { privateDirectory, writeAtomic } from "../dist/secrets.js";
+import { exec, temporary } from "./helpers.mjs";
+
+const scope = { firmId: "firm", audienceId: "team", targetId: "repo" };
+const trust = { ...scope, minimumGeneration: 2, algorithm: "hmac-sha256", key: "fixture" };
+function bundle(content = "One rule.", overrides = {}) {
+  const manifest = {
+    ...scope,
+    generation: 3,
+    sources: ["page"],
+    measuredBytes: Buffer.byteLength(content),
+    estimatedTokens: Math.ceil(Buffer.byteLength(content) / 4),
+    contentDigest: digest(content),
+    ...overrides,
+  };
+  return { manifest, content, signature: createHmac("sha256", trust.key).update(manifestBytes(manifest)).digest("base64") };
+}
+
+test("signatures cover identity, generation, source manifest, bytes and the combined token ceiling", () => {
+  const db = new Journal(":memory:");
+  try {
+    const good = bundle();
+    assert.deepEqual(verifyInstructions(good, trust, db), good);
+    for (const bad of [
+      { ...good, content: "changed" },
+      { ...good, manifest: { ...good.manifest, sources: ["replacement"] } },
+      bundle(undefined, { firmId: "other" }),
+      bundle(undefined, { audienceId: "other" }),
+      bundle(undefined, { targetId: "other" }),
+      bundle(undefined, { generation: 1 }),
+      bundle(undefined, { generation: 2 }),
+      bundle("different"),
+      bundle(undefined, { estimatedTokens: 20001 }),
+      bundle("x".repeat(80001), { estimatedTokens: 1 }),
+      bundle(undefined, { measuredBytes: 1 }),
+      bundle(undefined, { sources: ["one", "one"] }),
+    ])
+      assert.throws(() => verifyInstructions(bad, trust, db), /invalid/);
+    assert.equal(verifyInstructions(bundle("x".repeat(80000)), trust).manifest.estimatedTokens, 20000);
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const pin = { ...trust, algorithm: "ed25519", key: publicKey.export({ type: "spki", format: "pem" }) };
+    const signed = { ...good, signature: sign(null, manifestBytes(good.manifest), privateKey).toString("base64") };
+    assert.deepEqual(verifyInstructions(signed, pin), signed);
+    assert.throws(() => verifyInstructions(good, pin));
+    assert.throws(() => verifyInstructions(signed, trust));
+  } finally {
+    db.close();
+  }
+});
+
+test("isolated homes deliver a single copy and never split a multibyte character", async (t) => {
+  const root = await temporary(t);
+  const data = verifyInstructions(bundle("🐈".repeat(4500)), trust);
+  for (const [kind, env, name] of [
+    ["codex", "CODEX_HOME", "AGENTS.md"],
+    ["claude_code", "CLAUDE_CONFIG_DIR", "CLAUDE.md"],
+  ]) {
+    const h = { id: kind, kind, adapter: "cli" };
+    const { instructionEnv } = await materializeInstructions(root, data, h);
+    await materializeInstructions(root, data, h);
+    assert.deepEqual(await readdir(instructionEnv[env]), [name]);
+    assert.equal(await readFile(join(instructionEnv[env], name), "utf8"), data.content);
+  }
+  const result = await materializeInstructions(root, data, { id: "gemini_acp", kind: "gemini_acp", adapter: "acp" });
+  const dir = join(result.instructionEnv.GEMINI_CLI_HOME, ".gemini");
+  const chunks = await Promise.all(
+    (await readFile(join(dir, "GEMINI.md"), "utf8")).split("\n").map((p) => readFile(join(dir, p.slice(1)), "utf8")),
+  );
+  assert.ok(chunks.every((c) => Buffer.byteLength(c) <= 8192));
+  assert.equal(chunks.join(""), data.content);
+  const acp = await materializeInstructions(root, data, { id: "third", kind: "acp", adapter: "acp", appendSystemPrompt: true });
+  assert.equal(acp.systemPrompt, data.content);
+  assert.deepEqual(acp.instructionEnv, {});
+});
+
+test("recover reads a pinned signed mirror offline and refuses rollback or execution flags", async (t) => {
+  const root = await temporary(t);
+  const file = join(root, "mirror.json");
+  const invoke = (...args) =>
+    exec(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "recover", "--bundle", file, ...args], {
+      env: { CONTEXT_RUNNER_HOME: root },
+    });
+  await writeAtomic(file, JSON.stringify(bundle()));
+  await assert.rejects(invoke());
+  await privateDirectory(join(root, "secrets"), true);
+  await writeAtomic(join(root, "secrets", "recovery-trust.json"), JSON.stringify(trust));
+  const response = JSON.parse((await invoke()).stdout);
+  assert.equal(response.instructions, "One rule.");
+  assert.equal(response.offline, true);
+  assert.equal(response.spending, false);
+  assert.equal(response.customerWork, false);
+  await assert.rejects(invoke("--run", "anything"));
+  await writeAtomic(file, JSON.stringify(bundle(undefined, { generation: 2 })));
+  await assert.rejects(invoke());
+});

@@ -1,6 +1,7 @@
 // Updates a real 0.1.0 and 0.1.1 install, built from their release tags, under a stand-in for systemctl.
 // The proof on real launchd and systemd is test/update-proof.mjs, which CI runs on Linux on our own runner.
 import assert from "node:assert/strict";
+import { copyRuntime } from "../dist/runtime.js";
 import { createHash } from "node:crypto";
 import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -38,6 +39,7 @@ async function build(tag) {
 async function later(next) {
   const folder = join(builds, "v" + next);
   await cp(join(repository, "dist"), join(folder, "dist"), { recursive: true });
+  await copyRuntime(folder);
   await writeFile(join(folder, "package.json"), JSON.stringify({ type: "module", version: next }));
   return join(folder, "dist", "cli.js");
 }

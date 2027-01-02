@@ -4,6 +4,7 @@
 //   PROOF_FROM=github:contextdotbuild/context-runner#v0.3.0 node --test test/self-update-proof.mjs
 //   PROOF_FROM=head:0.3.0 node --test test/self-update-proof.mjs   (this checkout's code, labelled as an older version)
 import assert from "node:assert/strict";
+import { copyRuntime } from "../dist/runtime.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -30,6 +31,7 @@ async function newestTag() {
 async function labelled(version) {
   const folder = await mkdtemp(join(tmpdir(), "context-runner-head-"));
   await cp(new URL("../dist", import.meta.url), join(folder, "dist"), { recursive: true });
+  await copyRuntime(folder);
   await writeFile(join(folder, "package.json"), JSON.stringify({ type: "module", version }));
   return join(folder, "dist", "cli.js");
 }

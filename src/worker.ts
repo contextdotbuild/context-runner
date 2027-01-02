@@ -1,60 +1,208 @@
+import { dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { probeToolkit } from "./toolkit.js";
-import { runTurn, type Outcome } from "./adapters.js";
+import { redactDiagnostic } from "./adapters.js";
 import { Journal, lock } from "./journal.js";
 import type { Job } from "./lane.js";
 import { RunnerError } from "./protocol.js";
 import { removeFile } from "./secrets.js";
 import { statePaths } from "./state.js";
+import { authorityOf, checkAuthority } from "./authority.js";
+import { checkpoint, reloadCheckpoint, type Checkpoint } from "./checkpoint.js";
+import { legacy } from "./harness.js";
+import { digest, materializeInstructions, readBundle } from "./instructions.js";
+import { familyOf, type FactorySession } from "./session.js";
+import { AcpAdapter } from "./session-acp.js";
+import { CliAdapter } from "./session-cli.js";
+import { CodexAppServerAdapter } from "./session-codex.js";
+import { GatewayAdapter } from "./session-gateway.js";
 
-async function work({ claim, title, options, scopeUnit }: Job & { scopeUnit?: string }) {
+async function work({
+  claim,
+  title,
+  options,
+  scopeUnit,
+  harness = legacy(options.kind),
+  instructions,
+  externalId,
+  compact,
+}: Job & { scopeUnit?: string }) {
   const release = lock(options.spool + ".lock");
   if (!release) return;
   const journal = new Journal(statePaths(options.stateRoot).journal);
   const id = claim.spoolId;
   const controller = new AbortController();
-  let session = options.sessionId;
+  let session = externalId ?? options.sessionId;
   let lastBeat = Date.now();
+  let turnId: string | undefined;
+  const policy = authorityOf(claim);
+  const currentGrant = () => journal.currentGrant(policy);
+  const authorize = () => checkAuthority(policy, familyOf(harness), currentGrant());
+  const provider: FactorySession =
+    harness.adapter === "cli"
+      ? new CliAdapter()
+      : harness.adapter === "codex_app_server"
+        ? new CodexAppServerAdapter()
+        : harness.adapter === "acp"
+          ? new AcpAdapter(harness)
+          : new GatewayAdapter(harness, journal.budget(JSON.stringify([claim.targetId, claim.taskId])), undefined, () => {
+              const age = Date.now() - (journal.get("online", "runner") ?? 0);
+              return age >= 0 && age < 30000;
+            });
+  let checking = false;
+  let cancelling = false;
   const check = () => {
     const lane = journal.lane(id);
-    if (lane?.stopReason || lane?.status !== "running") controller.abort(lane?.stopReason ?? "shutdown");
+    if (lane?.stopReason || lane?.status !== "running") {
+      if (!cancelling) {
+        cancelling = true;
+        const abort = () => controller.abort(lane?.stopReason ?? "shutdown");
+        const force = setTimeout(abort, 1000);
+        provider
+          .cancel()
+          .catch(() => {})
+          .finally(() => {
+            clearTimeout(force);
+            abort();
+          });
+      }
+      return;
+    }
+    authorize();
     if (Date.now() - lastBeat >= 1000) {
       journal.heartbeat(id);
       lastBeat = Date.now();
+    }
+    if (!checking && turnId) {
+      checking = true;
+      journal.mailbox
+        .receive(id, provider, turnId, authorize)
+        .catch(() => {})
+        .finally(() => {
+          checking = false;
+        });
     }
   };
   let timer: NodeJS.Timeout | undefined;
   try {
     if (!journal.register(claim, options.spool, options.buildDepth, options.executionMode, scopeUnit)) return;
     timer = setInterval(() => {
-      try { check(); } catch { controller.abort("shutdown"); }
+      try {
+        check();
+      } catch {
+        controller.abort("withdrawn");
+      }
     }, 100);
-    let result: Outcome | undefined;
     try {
-      const toolkit = options.readOnly ? [] : await probeToolkit(options.path, controller.signal);
-      await runTurn({
-        ...options, toolkit, signal: controller.signal,
-        session: value => {
-          journal.attach(claim, value, options.cwd, title, true);
-          session = value;
+      authorize();
+      const saved = session && journal.get("checkpoint", session);
+      const cp: Checkpoint = saved || checkpoint(options.prompt, options.cwd, policy);
+      cp.constraints = policy;
+      const restore = () => reloadCheckpoint({ ...((session && journal.get("checkpoint", session)) || cp), constraints: policy });
+      const prompt =
+        saved && (compact || harness.adapter === "gateway_http") ? restore() + "\n\n" + options.prompt : options.prompt;
+      if (saved) cp.corrections = [...cp.corrections, options.prompt].slice(-6);
+      if (instructions && dirname(instructions.trustFile) !== join(options.stateRoot, "secrets")) {
+        throw new RunnerError("Instruction trust must be provisioned in private runner storage.");
+      }
+      const material = instructions
+        ? await materializeInstructions(
+            join(options.stateRoot, "instructions", claim.taskId ? digest(claim.taskId) : id),
+            await readBundle(instructions.bundle, instructions.trustFile, journal, claim.softwareTargetId ?? claim.targetId),
+            harness,
+          )
+        : {};
+      const toolkit = options.readOnly || harness.adapter !== "cli" ? [] : await probeToolkit(options.path, controller.signal);
+      authorize();
+      const result = await provider.run({
+        ...options,
+        ...policy,
+        ...material,
+        prompt,
+        toolkit,
+        currentGrant,
+        signal: controller.signal,
+        checkpoint: restore,
+        session: (nativeId) => {
+          const candidate = externalId ?? nativeId;
+          if (!externalId && journal.session(candidate)) throw new RunnerError("Session identifier already in use.");
+          journal.attach(claim, candidate, options.cwd, title, false);
+          session = candidate;
+          journal.patch(session, {
+            nativeId,
+            harness: harness.id,
+            family: familyOf(harness),
+            taskId: claim.taskId,
+            authority: policy,
+            compact: false,
+            reload: false,
+            options: options.startOptions,
+            readOnly: !!options.readOnly,
+            output: "",
+          });
+          journal.set("checkpoint", session, cp);
         },
-        result: value => { result = value; },
+        turn: (value) => {
+          if (!session) throw new RunnerError("Missing session.");
+          turnId = value;
+          journal.patch(session, { turnId });
+          journal.progress(claim, session, { status: "running", turnId });
+        },
+        interaction: (pendingInteraction) => {
+          if (!session) return;
+          if (pendingInteraction) journal.patch(session, { interaction: pendingInteraction });
+          else journal.clearInteraction(session);
+          journal.progress(claim, session, {
+            status: pendingInteraction ? "waiting_for_input" : "running",
+            turnId,
+            pendingInteraction,
+          });
+        },
+        output: (value) => {
+          if (session) journal.patch(session, { output: redactDiagnostic(value).slice(-32000) });
+        },
       });
       check();
+      if (cancelling) throw new RunnerError("Stopped.");
       controller.signal.throwIfAborted();
-      journal.finish(claim, session, result, session ? "idle" : undefined);
+      if (session) {
+        journal.patch(session, {
+          receipt: result.receipt,
+          output: redactDiagnostic(result.fullReport ?? result.summary ?? "").slice(-32000),
+        });
+        const current = journal.get("checkpoint", session) ?? cp;
+        if (result.status !== "failed") current.completedOperations = [...current.completedOperations, claim.operation].slice(-64);
+        if (result.status !== "failed" && result.summary)
+          current.completed = [...current.completed, redactDiagnostic(result.summary).slice(0, 2000)].slice(-8);
+        journal.set("checkpoint", session, current);
+      }
+      journal.finish(claim, session, { ...result, turnId }, session ? "idle" : undefined);
     } catch (error) {
-      const reason = controller.signal.reason;
-      const summary = reason === "shutdown" ? "The runner stopped during the turn. Check the local workspace." :
-        error instanceof RunnerError ? error.message : "The coding worker encountered a local error.";
-      journal.finish(claim, session, reason === "cancel" || reason === "withdrawn" ? undefined : {
-        status: reason === "shutdown" && session ? "cancelled" : "failed",
-        ...(session ? { resumable: false } : {}), summary,
-      }, session ? "blocked" : undefined);
+      const reason = journal.lane(id)?.stopReason ?? controller.signal.reason;
+      const summary =
+        reason === "shutdown"
+          ? "The runner stopped during the turn. Check the local workspace."
+          : error instanceof RunnerError
+            ? error.message
+            : "The coding worker encountered a local error.";
+      const resume = reason === "cancel" && provider.capabilities.resume && harness.adapter !== "cli";
+      journal.finish(
+        claim,
+        session,
+        reason === "cancel" || reason === "withdrawn"
+          ? undefined
+          : {
+              status: reason === "shutdown" && session ? "cancelled" : "failed",
+              ...(session ? { resumable: false } : {}),
+              summary,
+            },
+        session ? (resume ? "idle" : "blocked") : undefined,
+      );
     }
     await removeFile(options.spool);
   } finally {
     clearInterval(timer);
+    if (session && turnId && journal.thread(session).turnId === turnId) journal.clearInteraction(session);
     journal.close();
     release();
   }

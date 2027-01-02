@@ -1,3 +1,4 @@
+import type { ReadResult } from "./controls.js";
 import { refresh, request, responseJson, type Connection, type Fetch } from "./oauth.js";
 import { bounded, parseSync, record, RunnerError, type Report, type Sync } from "./protocol.js";
 
@@ -244,14 +245,28 @@ export class McpClient {
     return result;
   }
 
+  async sendReadResult(input: ReadResult, signal: AbortSignal) {
+    const receipt = record(await this.tool("coding_runner_read_result",input,signal));
+    if (receipt.contractVersion !== 1 || receipt.requestId !== input.requestId) throw new RunnerError("Mismatched read receipt.");
+  }
+
   async report(input: Report, signal: AbortSignal) {
-    const { fullReport, ...summary } = input;
-    const send = async (report: Report) => record(await this.tool("coding_runner_report", report, signal));
+    // Execution evidence stays in the journal. The v1 report schema is strict.
+    const { receipt: _execution, delivery: _delivery, ...wire } = input;
+    const { fullReport, ...summary } = wire;
+    const send = async (report: Report) => {
+      try { return record(await this.tool("coding_runner_report", report, signal)); }
+      catch (error) {
+        if (!(error instanceof RunnerInputInvalid) || !report.turnId || report.pendingInteraction) throw error;
+        const { turnId: _turn, ...legacy } = report;
+        return record(await this.tool("coding_runner_report",legacy,signal));
+      }
+    };
     let receipt: Record<string, unknown>;
     if (fullReport === undefined || Date.now() < this.retryFullReportAt) receipt = await send(summary);
     else {
       try {
-        receipt = await send(input);
+        receipt = await send(wire);
       } catch (error) {
         if (error instanceof ReportTooLarge) {
           // Context's request limit is in bytes, which an encoded 200,000-character report can pass. Send the summary alone.
@@ -264,7 +279,7 @@ export class McpClient {
         }
       }
     }
-    if (receipt.contractVersion !== 1 || !bounded(receipt.taskId) || receipt.taskId !== input.taskId) {
+    if (receipt.contractVersion !== 1 || (input.taskId !== undefined && !bounded(receipt.taskId)) || receipt.taskId !== input.taskId) {
       throw new RunnerError("Context returned a mismatched coding report receipt.");
     }
   }

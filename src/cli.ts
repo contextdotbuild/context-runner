@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { registration } from "./harness.js";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readdir, rm, rmdir } from "node:fs/promises";
@@ -25,12 +26,13 @@ import { releaseRepository } from "./updater.js";
 const line = `npx --yes github:${releaseRepository}`;
 const usage = `Run Factory locally or connect a project to Context.
 
+  factory recover --bundle <signed-mirror>
   factory init
   factory mcp
 
   context-runner connect <claude|codex> [--project <dir>...] [--name <label>]
                          [--url <mcp-runner-url> | --staging] [--full-access | --yolo]
-                         [--build-depth quick_change|verified_build]
+                         [--build-depth quick_change|verified_build] [--harness <id-or-json>...]
   context-runner canary [<version> <pid> <challenge>]
   context-runner enable <version> <pid>
   context-runner toolkit
@@ -140,7 +142,7 @@ async function connect(paths: Paths, args: string[]) {
   const { values, positionals } = parseArgs({
     args, allowPositionals: true,
     options: {
-      project: { type: "string", multiple: true }, name: { type: "string" },
+      harness: { type: "string", multiple: true }, project: { type: "string", multiple: true }, name: { type: "string" },
       url: { type: "string" }, staging: { type: "boolean" }, "full-access": { type: "boolean" },
       yolo: { type: "boolean" }, "build-depth": { type: "string" },
     },
@@ -148,6 +150,10 @@ async function connect(paths: Paths, args: string[]) {
   if (positionals.length !== 1 || !["claude", "codex"].includes(positionals[0])) throw new RunnerError("Choose claude or codex.");
   if (values.url && values.staging) throw new RunnerError("Choose either --url or --staging.");
   const kind: RunnerKind = positionals[0] === "claude" ? "claude_code" : "codex";
+  const harnesses = values.harness?.map(registration);
+  if (harnesses && (harnesses.length > 32 || new Set(harnesses.map(h => h.id)).size !== harnesses.length)) {
+    throw new RunnerError("Choose distinct harness IDs.");
+  }
   const name = (values.name ?? label(kind)).trim();
   if (!bounded(name)) throw new RunnerError("Use a runner name between 1 and 256 characters.");
   const url = runnerEndpoint(values.url ?? (values.staging ? staging : production));
@@ -157,8 +163,8 @@ async function connect(paths: Paths, args: string[]) {
   if (existing) {
     // Connecting again keeps the sign-in and updates the runner in place.
     if (existing.disconnecting) throw new RunnerError("Finish removing the runner with context-runner disconnect.");
-    if (existing.kind !== kind) {
-      throw new RunnerError(`This computer is connected with ${label(existing.kind)}. To switch, run disconnect first.`);
+    if (existing.kind !== kind && !harnesses) {
+      throw new RunnerError(`This computer is connected with ${label(existing.kind)}. Use --harness to register additional providers.`);
     }
     const raw = await paths.secrets.read();
     if (raw && (values.url || values.staging) && loadConnection(raw).runnerUrl !== url) {
@@ -169,16 +175,16 @@ async function connect(paths: Paths, args: string[]) {
     }
     const here = values.project ? undefined : await project(process.cwd()).catch(() => undefined);
     const named = values.project ? await Promise.all(values.project.map(project)) : here?.git ? [here] : [];
-    return update(paths, { named, depth, name: values.name === undefined ? undefined : name });
+    return update(paths, { named, depth, harnesses, name: values.name === undefined ? undefined : name });
   }
   const path = executablePath();
   system();
-  await findBinary(kind, path);
+  if (!harnesses) await findBinary(kind, path);
   const projects = [...new Map((await Promise.all((values.project ?? [process.cwd()]).map(project)))
     .map(item => [item.id, item])).values()];
   for (const item of projects) checkProjectScope(paths, item.path);
   if (projects.length > targetLimit) throw new RunnerError(`A runner supports up to ${targetLimit} projects.`);
-  const config: Config = { id: randomBytes(10).toString("hex"), kind, name, path, projects,
+  const config: Config = { id: randomBytes(10).toString("hex"), kind, name, path, projects, harnesses,
     ...executionProfile({ provisioned: process.env.CONTEXT_RUNNER_PROVISIONED, fullAccess, depth }) };
   await management(paths, async () => {
     if (await readConfig(paths)) throw new RunnerError("A runner is already configured. Run connect again to update it.");
@@ -257,7 +263,7 @@ function shared(config: Config, { added, left }: { added: number; left: number }
 }
 
 /** Installs this version, keeps the sign-in and connection, and restarts the service between tasks. */
-async function update(paths: Paths, { named = [], name, depth, fromService }: { depth?: BuildDepth; named?: Project[]; name?: string; fromService?: string }) {
+async function update(paths: Paths, { named = [], name, depth, fromService, harnesses }: { harnesses?: Config["harnesses"]; depth?: BuildDepth; named?: Project[]; name?: string; fromService?: string }) {
   const version = await packageVersion();
   if (fromService !== undefined && fromService !== version) {
     throw new RunnerError(`This copy of the runner is version ${version}, not ${fromService}.`);
@@ -270,6 +276,7 @@ async function update(paths: Paths, { named = [], name, depth, fromService }: { 
       throw new RunnerError(`This runner already has version ${installed}, which is newer than ${version}.`);
     }
     if (name !== undefined) config.name = name;
+    if (harnesses) config.harnesses = harnesses;
     if (depth !== undefined) config.buildDepth = depth;
     const found = await share(paths, config, named);
     const { release } = await installRelease(paths);
@@ -397,6 +404,11 @@ async function requiredConfig(paths: Paths) {
 async function main([command, ...args]: string[]) {
   if (!command || command === "--help" || command === "-h" || args[0] === "--help") {
     console.log(usage);
+    return;
+  }
+  if (command === "recover") {
+    if (args.length !== 2 || args[0] !== "--bundle" || !args[1]) throw new RunnerError("Use factory recover --bundle <signed-mirror>.");
+    console.log(JSON.stringify(await (await import("./recovery.js")).recover(statePaths(),resolve(args[1]))));
     return;
   }
   if (command === "mcp" && !args.length) {

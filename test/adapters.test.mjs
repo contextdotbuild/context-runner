@@ -350,4 +350,8 @@ test("masking a line of repeated placeholders keeps the next recovery sentence",
   const login = "Not logged in · Please run /login";
   const error = new RunnerError(repeated + "Authorization: Bearer FixtureMarker-\n" + login);
   assert.equal(error.message, repeated + "[redacted]\n" + login);
+  const legacy = "[redacted] hidden [redacted]'[0m " + login + " [redacted] extra'[0m";
+  assert.equal(new RunnerError(legacy).message, "[redacted] " + login + " [redacted]");
+  const lines = "[redacted] \u2028".repeat(8000);
+  assert.equal(new RunnerError(lines).message, lines);
 });

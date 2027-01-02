@@ -39,14 +39,29 @@ function redactFields(text: string) {
 
 const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_pat_\w+|xox[baprs]-[\w-]+|AIza[\w-]{20,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/gu;
 
+// Older summaries could lose ESC and mask only the first word of a colored, quoted value.
+// Keep the first placeholder up to its closing color sequence, even with nested placeholders.
+function redactLegacyQuotes(text: string) {
+  if (!text.includes("[redacted]")) return text;
+  let result = "";
+  let offset = 0;
+  let start: number | undefined;
+  for (const match of text.matchAll(/\[redacted\](?=[ \t])|["']\[[0-9;:]*m|[\r\n\u2028\u2029]/gu)) {
+    if (match[0] === "[redacted]") {
+      start ??= match.index;
+    } else {
+      if (start !== undefined && match[0].length > 1) {
+        result += text.slice(offset, start) + "[redacted]";
+        offset = match.index + match[0].length;
+      }
+      start = undefined;
+    }
+  }
+  return result + text.slice(offset);
+}
+
 export function stripDiagnosticControls(text: string) {
-  return stripVTControlCharacters(text)
-    // Older summaries could lose ESC and mask only the first word of a colored, quoted value.
-    // Scan each physical line once, even when the value contains more placeholders.
-    .replace(/^[^\r\n]*["']\[[0-9;:]*m/gmu, prefix => {
-      const start = prefix.search(/\[redacted\][ \t]/u);
-      return start < 0 ? prefix : prefix.slice(0, start) + "[redacted]";
-    })
+  return redactLegacyQuotes(stripVTControlCharacters(text))
     // Old queued summaries may already have lost the ESC byte of a color sequence.
     .replace(/\[[0-9;:]+m(?!s?\])/gu, "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu, "")

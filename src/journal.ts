@@ -138,6 +138,13 @@ export class Journal extends SessionStore {
     });
   }
 
+  recordCorrection(id: string, text: string) {
+    this.transaction(() => {
+      const cp = this.get("checkpoint",id);
+      if (cp) this.set("checkpoint",id,{ ...cp,corrections:[...cp.corrections,text].slice(-6) });
+    });
+  }
+
   defer(claim: Claim, session: string, command: Command, due: number) {
     this.transaction(() => {
       this.editQueue(claim.outboxId,session,command,due);

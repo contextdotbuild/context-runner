@@ -165,7 +165,14 @@ test("a replacement supervisor reads, steers and answers the same live pipe with
 test("durable queue edit, delete, send now, settings, compaction, clear and grant revocation", async (t) => {
   const f = await setup(t);
   await f.tick(f.make({ kind: "update_settings", settings: { model: "selected" } }));
-  const start = f.make({ text: "original", sensitive: true });
+  const facts = {
+    lockedDecisions: ["keep"],
+    documentRevisions: [{ id: "spec", revision: "v2" }],
+    reviewed: [{ repository: "repo", commit: "abc" }],
+    outstanding: ["verify"],
+    openApprovals: ["publish"],
+  };
+  const start = f.make({ text: "original", sensitive: true, checkpoint: facts });
   await f.tick(start);
   await f.finish();
   const id = f.reports.find((r) => r.status === "idle").externalThreadId;
@@ -183,12 +190,10 @@ test("durable queue edit, delete, send now, settings, compaction, clear and gran
   );
   assert.equal(f.db.queued(id).length, 1);
   const cp = f.db.get("checkpoint", id);
-  f.db.set("checkpoint", id, {
-    ...cp,
-    lockedDecisions: ["keep"],
-    reviewed: [{ repository: "repo", commit: "abc" }],
-    openApprovals: ["publish"],
-  });
+  for (const [key, value] of Object.entries(facts)) assert.deepEqual(cp[key], value);
+  assert.equal(cp.originalRequest, "original");
+  assert.equal(cp.constraints.sensitive, true);
+  assert.deepEqual(cp.completedOperations, [start.idempotencyKey]);
   await f.tick(control("queue_send_now", { queuedMessageId: edit.outboxId }));
   await f.tick();
   await f.finish();
@@ -252,4 +257,34 @@ test("diff reads are scoped to the recorded Git worktree and literal tracked fil
     );
   assert.match((await read("file")).result.diff.patch.content, /changed/);
   assert.equal((await read("../file")).ok, false);
+});
+
+test("live read stays within the encoded Context byte budget and retains the latest output", async (t) => {
+  const f = await setup(t);
+  await f.tick(f.make({ text: "first" }));
+  await f.finish();
+  const id = f.reports.find((r) => r.status === "idle").externalThreadId;
+  f.db.patch(id, { output: '🐈"'.repeat(6000) + "latest" });
+  for (const maxBytes of [undefined, 1024]) {
+    f.reads.push({ requestId: "budget", kind: "inspect", externalThreadId: id, sections: ["output"], maxBytes });
+    await f.tick();
+    const { result } = f.responses.at(-1);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= (maxBytes ?? 32768));
+    assert.equal(result.output.truncated, true);
+    assert.match(result.output.text, /latest$/);
+    assert.ok(result.output.text.isWellFormed());
+  }
+});
+
+test("a revoked grant stops the detached worker before it can accept another correction", async (t) => {
+  const f = await setup(t);
+  await f.tick(f.make({ text: "hold" }));
+  const { externalThreadId, turnId } = await until(() => f.db.reports()[0]?.report, 20000);
+  await f.restart();
+  f.grants.push({ ...grant, revoked: true });
+  await f.tick(f.make({ kind: "message", delivery: "steer", externalThreadId, expectedTurnId: turnId, text: "later" }));
+  await f.finish();
+  assert.equal(f.db.session(externalThreadId).state, "blocked");
+  assert.ok(f.reports.some((r) => r.status === "failed" && r.summary.includes("revoked")));
+  assert.equal((await readTape(join(f.work, "session.jsonl"))).some((r) => r.method === "turn/steer"), false);
 });

@@ -303,7 +303,7 @@ export class Runner {
         } else {
           const due = command.kind === "message" ? command.sendAt : command.kind === "control" ? command.controlParams?.sendAt : undefined;
           if (command.kind === "message" && command.delivery === "steer" && !active) throw new RunnerError("No active turn to steer.");
-          if (command.kind === "message" && active && command.delivery !== "queue" && !due && !command.compactFirst && !command.options) {
+          if (command.kind === "message" && active && command.delivery !== "queue" && !due && !command.compactFirst && !command.options && !command.checkpoint) {
             if ((command.readOnly && !state.readOnly) || JSON.stringify(policy.excludedFamilies) !== JSON.stringify(state.authority?.excludedFamilies)) {
               throw new RunnerError("This turn cannot accept the requested execution restrictions.");
             }
@@ -311,8 +311,7 @@ export class Runner {
               { kind:"steer",text:command.text,expectedTurnId:state.turnId });
             if (!result) throw new RunnerError("No delivery receipt.");
             if (result.delivery !== "queued") {
-              const cp = this.journal.get("checkpoint",id!);
-              if (cp) this.journal.set("checkpoint",id!,{ ...cp,corrections:[...cp.corrections,command.text].slice(-6) });
+              this.journal.recordCorrection(id!,command.text);
               this.journal.finish(claim,id,{ status:"running",...result,turnId:this.journal.thread(id!).turnId,
                 summary:result.delivery === "injected" ? "Delivered to the active turn." : "Interrupted the turn to deliver the message." });
               continue;
@@ -380,7 +379,7 @@ export class Runner {
               JSON.stringify(policy.excludedFamilies) !== JSON.stringify(state.authority?.excludedFamilies)) {
             throw new RunnerError("Queued message restrictions do not match the active turn.");
           }
-          if (q.command.kind !== "message" || q.command.options || q.command.compactFirst) {
+          if (q.command.kind !== "message" || q.command.options || q.command.compactFirst || q.command.checkpoint) {
             throw new RunnerError("This message needs a separate turn.");
           }
           const queued = this.journal.takeQueued(q.id,id);
@@ -392,7 +391,8 @@ export class Runner {
               this.journal.defer(queued,id,q.command,0);
               throw new RunnerError("The provider can only deliver this message on the next turn.");
             }
-            this.journal.finish(queued,id,{ status:"running", ...result,turnId:state.turnId });
+            this.journal.recordCorrection(id,q.command.text);
+            this.journal.finish(queued,id,{ status:"running", ...result,turnId:this.journal.thread(id).turnId });
           } catch (error) {
             if (!this.journal.queued(id).some(item => item.id === q.id)) {
               this.journal.finish(queued,id,{ status:"failed",summary:message(error) });
@@ -542,7 +542,7 @@ export class Runner {
       const freshContext = state.compact || (command.kind === "message" && command.compactFirst);
       const compact = freshContext || state.reload || command.kind === "control";
       const prompt = command.kind === "control" ? "Continue the outstanding work. Do not repeat completed operations." : command.text;
-      await launchLane({ claim,harness,instructions:config.instructions,externalId:prior?.id,compact,title: prior?.title ?? claim.title, options: {
+      await launchLane({ claim,harness,checkpoint:command.checkpoint,instructions:config.instructions,externalId:prior?.id,compact,title: prior?.title ?? claim.title, options: {
         ...policy, kind, cwd, binary, path, fullAccess, readOnly: command.readOnly || state.readOnly, prompt,
         sessionId: freshContext || state.nativeId === "" ? undefined : state.nativeId ?? prior?.id,
         stateRoot: this.paths.root, spool: this.spool(claim), startOptions, gitDirs,

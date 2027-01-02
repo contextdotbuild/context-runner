@@ -154,6 +154,12 @@ are available through the live context section. A CLI that omits model
 identity gets an `unknown` model receipt. A checkpoint is context for an
 approved continuation. Restarting never reissues the original command.
 
+Starts and messages can include a structured `checkpoint` with locked decisions,
+document revisions, reviewed commits, completed and outstanding work, and open
+approvals. See [the field definitions](src/checkpoint.ts). The runner owns the
+original request, corrections, active worktree, authority and completed
+operation IDs. A supplied checkpoint cannot override those fields.
+
 A gateway registration requires `kind` and `adapter` set to `gateway_http`,
 a unique `id`, a chat-completions `url`, a pinned `family` and `model`, and an
 integer task limit in `budgetMicros`. Provision `FACTORY_GATEWAY_TOKEN` only

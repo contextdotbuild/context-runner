@@ -47,6 +47,8 @@ export async function liveRead(
   };
   try {
     let result: Record<string, unknown>;
+    const limit = request.maxBytes ?? 32768;
+    const fits = () => Buffer.byteLength(JSON.stringify(result)) <= limit;
     if (request.kind === "search") {
       const threads = journal
         .sessions(!!request.includeFailed)
@@ -63,6 +65,11 @@ export async function liveRead(
         threads: page,
         nextCursor: offset + page.length < threads.length ? String(offset + page.length) : undefined,
       };
+      while (page.length > 1 && !fits()) {
+        page.pop();
+        result.nextCursor = String(offset + page.length);
+        result.truncated = true;
+      }
     } else {
       const s = journal.session(request.externalThreadId!);
       if (!s || !visible(s)) throw new Error();
@@ -107,14 +114,31 @@ export async function liveRead(
         result.diff = target.git ? await diff(s.cwd, request.diffPath) : { files: [] };
       }
     }
-    for (const section of ["timeline", "outline", "output", "diff", "queue", "interactions"]) {
-      if (Buffer.byteLength(JSON.stringify(result)) <= (request.maxBytes ?? 48000)) break;
+    // Measure the actual encoded response, including JSON escaping and multibyte characters.
+    const output = result.output as { text: string; truncated: boolean } | undefined;
+    const text = output?.text;
+    if (output) output.text = "";
+    for (const section of ["timeline", "outline", "diff", "queue", "interactions"]) {
+      if (fits()) break;
       if (section in result) {
         delete result[section];
         result.truncated = true;
       }
     }
-    if (Buffer.byteLength(JSON.stringify(result)) > (request.maxBytes ?? 48000)) throw new Error();
+    if (output && text) output.text = text;
+    if (output && !fits()) {
+      const chars = Array.from(output.text);
+      output.truncated = true;
+      let lo = 0, hi = chars.length;
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        output.text = chars.slice(chars.length - mid).join("");
+        if (fits()) lo = mid;
+        else hi = mid - 1;
+      }
+      output.text = chars.slice(chars.length - lo).join("");
+    }
+    if (!fits()) throw new Error();
     return { ...base, ok: true, result };
   } catch {
     return { ...base, ok: false, errorCode: "unavailable", errorMessage: "The requested session detail is unavailable." };

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { workFacts, type WorkFacts } from "./checkpoint.js";
 import { authorityOf, grant, type Authority, type Grant } from "./authority.js";
 import { controls, settings, threadCommand, readRequest, type Interaction, type ReadRequest, type Settings } from "./controls.js";
 import type { ExecutionReceipt } from "./session.js";
@@ -33,6 +34,7 @@ export type Command = Authority & {
   /** Run with no file writes and no network, whatever the runner's access. */
   readOnly?: true;
   optionRefusal?: string;
+  checkpoint?: WorkFacts;
 } & (
   { kind: "start"; title?: string; options?: StartOptions } |
   { kind: "update_settings"; settings: Settings } |
@@ -139,7 +141,9 @@ function parseCommand(value: unknown): Command {
   }
   const marker = item[readOnlyField];
   if (marker !== undefined && typeof marker !== "boolean") throw new RunnerError("Context returned an invalid coding command.");
-  const fields = { ...authorityOf(item), outboxId, taskId, targetId, idempotencyKey, text, workUrl, authorName, ...(marker ? { readOnly: true as const } : {}) };
+  const facts = item.checkpoint === undefined ? undefined : workFacts.safeParse(item.checkpoint);
+  if (facts && (!facts.success || (kind !== "start" && kind !== "message"))) throw new RunnerError("Invalid task checkpoint.");
+  const fields = { ...authorityOf(item), ...(facts && { checkpoint: facts.data }), outboxId, taskId, targetId, idempotencyKey, text, workUrl, authorName, ...(marker ? { readOnly: true as const } : {}) };
   if (kind === "start" && externalThreadId === undefined && (title === undefined || bounded(title))) {
     const start = { ...fields, kind: "start" as const, title };
     if (item.options === undefined) return start;

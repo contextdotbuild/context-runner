@@ -26,6 +26,7 @@ async function work({
   instructions,
   externalId,
   compact,
+  checkpoint: facts,
 }: Job & { scopeUnit?: string }) {
   const release = lock(options.spool + ".lock");
   if (!release) return;
@@ -96,28 +97,32 @@ async function work({
     try {
       authorize();
       const saved = session && journal.get("checkpoint", session);
-      const cp: Checkpoint = saved || checkpoint(options.prompt, options.cwd, policy);
-      cp.constraints = policy;
+      const cp: Checkpoint = { ...(saved || checkpoint(options.prompt, options.cwd, policy)), ...facts, constraints: policy };
       const restore = () => reloadCheckpoint({ ...((session && journal.get("checkpoint", session)) || cp), constraints: policy });
-      const prompt =
-        saved && (compact || harness.adapter === "gateway_http") ? restore() + "\n\n" + options.prompt : options.prompt;
-      if (saved) cp.corrections = [...cp.corrections, options.prompt].slice(-6);
       if (instructions && dirname(instructions.trustFile) !== join(options.stateRoot, "secrets")) {
         throw new RunnerError("Instruction trust must be provisioned in private runner storage.");
       }
-      const material = instructions
+      const material: { instructionDigest?: string; instructionEnv?: NodeJS.ProcessEnv; systemPrompt?: string } = instructions
         ? await materializeInstructions(
             join(options.stateRoot, "instructions", claim.taskId ? digest(claim.taskId) : id),
             await readBundle(instructions.bundle, instructions.trustFile, journal, claim.softwareTargetId ?? claim.targetId),
             harness,
           )
         : {};
+      const priorDigest = session ? journal.thread(session).instructionDigest : undefined;
+      if (priorDigest && !material.instructionDigest) throw new RunnerError("This session requires signed instructions.");
+      const rotated = !!session && material.instructionDigest !== priorDigest;
+      const prompt = saved && (compact || rotated || harness.adapter === "gateway_http")
+        ? reloadCheckpoint(cp) + "\n\n" + options.prompt
+        : facts ? "Task context: " + JSON.stringify(facts) + "\n\n" + options.prompt : options.prompt;
+      if (saved) cp.corrections = [...cp.corrections, options.prompt].slice(-6);
       const toolkit = options.readOnly || harness.adapter !== "cli" ? [] : await probeToolkit(options.path, controller.signal);
       authorize();
       const result = await provider.run({
         ...options,
         ...policy,
         ...material,
+        sessionId: rotated ? undefined : options.sessionId,
         prompt,
         toolkit,
         currentGrant,
@@ -134,7 +139,9 @@ async function work({
             family: familyOf(harness),
             taskId: claim.taskId,
             authority: policy,
-            compact: false,
+            instructionDigest: material.instructionDigest,
+            // A queued follow-up on a stateless ACP endpoint needs a new session and the checkpoint.
+            compact: harness.adapter === "acp" && !provider.capabilities.resume && !provider.capabilities.load,
             reload: false,
             options: options.startOptions,
             readOnly: !!options.readOnly,

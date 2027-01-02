@@ -17,6 +17,7 @@ export type Job = {
   instructions?: Config["instructions"];
   externalId?: string;
   compact?: boolean;
+  checkpoint?: import("./checkpoint.js").WorkFacts;
   options: Omit<TurnOptions, "signal" | "session" | "result"> & { buildDepth: BuildDepth; executionMode: ExecutionMode };
 };
 

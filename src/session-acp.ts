@@ -1,3 +1,4 @@
+import { authorityOf } from "./authority.js";
 import { operatorEnv, success } from "./adapters.js";
 import { bounded, record, RunnerError } from "./protocol.js";
 import { authorize, familyOf, receipt, SingleTurn, type Harness, type SessionCapabilities, type SessionInput } from "./session.js";
@@ -82,14 +83,21 @@ export class AcpAdapter extends SingleTurn {
             ? "session/load"
             : undefined;
       if (!method) throw new RunnerError("This provider cannot reopen a session.");
+      const policy = authorityOf(input);
+      const metadata = {
+        ...(Object.keys(policy).length && { "context.build/executionAuthority": policy }),
+        ...(input.systemPrompt && h.appendSystemPrompt && method === "session/new" && { systemPromptAppend: input.systemPrompt }),
+      };
       const opened = await rpc.call(method, {
         sessionId: input.sessionId,
         cwd: input.cwd,
         mcpServers: [],
-        ...(input.systemPrompt && h.appendSystemPrompt && { _meta: { systemPromptAppend: input.systemPrompt } }),
+        ...(Object.keys(metadata).length && { _meta: metadata }),
       });
       const meta = record(opened._meta);
-      if (bounded(meta.actualFamily)) authorize(input, meta.actualFamily);
+      const route = bounded(meta.actualFamily) ? meta.actualFamily : family;
+      authorize(input, route);
+      if (family !== "unknown" && route !== family) throw new RunnerError("Session substituted the pinned family.");
       const id = opened.sessionId ?? input.sessionId;
       if (!bounded(id) || (input.sessionId && id !== input.sessionId)) throw new RunnerError("Missing or mismatched session.");
       let model = record(opened.models).currentModelId;
@@ -114,12 +122,15 @@ export class AcpAdapter extends SingleTurn {
         }
         if (result.stopReason !== "end_turn") throw new RunnerError("Provider stopped before completing the turn.");
         const meta = record(result._meta);
+        const actual = bounded(meta.actualFamily) ? meta.actualFamily : route;
+        authorize(input, actual);
+        if (route !== "unknown" && actual !== route) throw new RunnerError("Session substituted the pinned family.");
         return {
           ...success(output || undefined),
           receipt: receipt(
             input,
             "acp",
-            bounded(meta.actualFamily) ? meta.actualFamily : family,
+            actual,
             bounded(meta.actualModel) ? meta.actualModel : bounded(model) ? model : undefined,
           ),
         };

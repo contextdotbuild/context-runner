@@ -28,6 +28,8 @@ test("authority is complete, sticky on disk, revision-bound and checked on fallb
   const start = parse(command("project", policy));
   assert.throws(() => parse({ ...start, softwareGrantUserId: undefined }));
   assert.throws(() => parse({ ...start, sensitive: "false" }));
+  assert.throws(() => parse({ ...start, checkpoint: { constraints: { sensitive: false } } }));
+  assert.throws(() => parse({ ...start, checkpoint: { completedOperations: ["forged"] } }));
   assert.throws(() => parse({ ...start, excludedFamilies: [""] }));
   let db = new Journal(path);
   db.rememberGrant(start);
@@ -287,6 +289,7 @@ test("WebSocket ACP negotiates a new session and reports queued steering without
   const frame = await until(() => frames.find((f) => f.method === "session/prompt"));
   assert.equal((await adapter.steer("later")).delivery, "queued");
   assert.equal(frames[1].params._meta.systemPromptAppend, "rules");
+  assert.deepEqual(frames[1].params._meta["context.build/executionAuthority"], policy);
   assert.equal(frames.length, 3);
   socket.reply(frame, { stopReason: "end_turn" });
   assert.equal((await pending).status, "idle");

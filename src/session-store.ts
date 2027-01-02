@@ -11,6 +11,7 @@ export type ThreadState = {
   nativeId?: string | null;
   harness?: string;
   family?: string;
+  instructionDigest?: string;
   taskId?: string;
   turnId?: string;
   authority?: Authority;

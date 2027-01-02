@@ -1,3 +1,4 @@
+import { harnessSchema, type Harness } from "./session.js";
 import type { BuildDepth, ExecutionMode } from "./profile.js";
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
@@ -8,6 +9,8 @@ import type { Project } from "./projects.js";
 export type Config = {
   id: string;
   kind: RunnerKind;
+  harnesses?: Harness[];
+  instructions?: { bundle: string; trustFile: string };
   name: string;
   path: string;
   fullAccess: boolean;
@@ -40,6 +43,8 @@ export async function readConfig(paths: Paths): Promise<Config | undefined> {
   const config = record(JSON.parse(raw));
   if (typeof config.id !== "string" || !/^[0-9a-f]{20}$/.test(config.id) ||
       (config.kind !== "codex" && config.kind !== "claude_code") ||
+      (config.harnesses !== undefined && !harnessSchema.array().min(1).max(32).safeParse(config.harnesses).success) ||
+      (config.instructions !== undefined && (!bounded(record(config.instructions).bundle,4096) || !bounded(record(config.instructions).trustFile,4096))) ||
       !bounded(config.name) || typeof config.path !== "string" || typeof config.fullAccess !== "boolean" ||
       (config.buildDepth !== undefined && config.buildDepth !== "quick_change" && config.buildDepth !== "verified_build") ||
       (config.executionMode !== undefined && !(config.fullAccess

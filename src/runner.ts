@@ -1,3 +1,10 @@
+import { authorityOf, checkAuthority, inheritAuthority } from "./authority.js";
+import { controls, type ReadResult } from "./controls.js";
+import { defaults, inventory, resolveHarness } from "./harness.js";
+import { liveRead } from "./live-read.js";
+import { familyOf } from "./session.js";
+import type { Config } from "./state.js";
+import { compareVersions } from "./release.js";
 import { randomUUID } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { readdir } from "node:fs/promises";
@@ -20,6 +27,7 @@ import { SelfUpdate } from "./updater.js";
 type Active = { claim: Claim; controller: AbortController; promise: Promise<void>; target: string; session?: string };
 type Transport = {
   sync(input: Sync, signal: AbortSignal): Promise<Synced>;
+  sendReadResult?(result: ReadResult, signal: AbortSignal): Promise<void>;
   report(report: Report, signal: AbortSignal): Promise<void>;
 };
 
@@ -102,6 +110,10 @@ export class Runner {
         }
       } finally { release?.(); }
     }
+    // The detached turn retains its live context. Rehydrate the next new turn from the private checkpoint.
+    for (const session of this.journal.sessions()) {
+      if (this.journal.get("checkpoint",session.id)) this.journal.patch(session.id,{ reload:true });
+    }
     const live = new Set([...this.active].map(turn => turn.claim.spoolId));
     for (const entry of await readdir(this.paths.spool)) {
       if (/^[a-f0-9-]{36}(?:\.lock)?$/.test(entry) && !live.has(entry.split(".")[0])) {
@@ -143,9 +155,12 @@ export class Runner {
     if (!config || config.disconnecting) return;
     const approved = new Map(config.projects.map(project => [project.id, project]));
     const workspaces = config.projects.map(({ id, name, description }) => ({ id, name, ...(description ? { description } : {}) }));
+    const modern = !this.version || compareVersions(this.version,"0.3.5") >= 0;
     const base = { contractVersion: version, runnerKind: config.kind, runnerName: config.name, workspaces,
-      runOptions: { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true },
-      ...(this.version ? { runnerVersion: this.version, abilities: abilities(config.fullAccess) } : {}),
+      runOptions: { supportsModel: true, supportsReasoningLevel: true, supportsBaseBranch: true,
+        ...(config.harnesses && { supportsProviderId:true,profiles:inventory(config).map(h => ({ id:h.id,name:h.id,kind:h.kind })) }) },
+      ...(this.version ? { runnerVersion: this.version } : {}),
+      abilities: [...abilities(config.fullAccess), ...(modern ? controls : [])] as Ability[],
     } as const;
     const preflight = await this.transport.sync({ ...base, claimLimit: 0 }, signal);
     this.journal.bind(preflight.connectionId);
@@ -154,7 +169,9 @@ export class Runner {
       if (disabled.has(turn.target) || !approved.has(turn.target)) turn.controller.abort("withdrawn");
     }
 
-    const sessionThreads = this.journal.sessions().filter(session => !disabled.has(session.targetId) && approved.has(session.targetId))
+    for (const grant of preflight.softwareGrants ?? []) this.journal.rememberGrant(grant);
+    await this.reads(preflight,disabled,signal);
+    const sessionThreads = this.journal.sessions().filter(session => !this.journal.thread(session.id).archived && !disabled.has(session.targetId) && approved.has(session.targetId))
       .slice(0, threadLimit).map(session => ({
         externalThreadId: session.id, title: session.title, targetId: session.targetId,
         targetName: approved.get(session.targetId)!.name, status: session.state === "running" ? "running" as const : "idle" as const,
@@ -163,7 +180,7 @@ export class Runner {
     for (const { seq, targetId, report } of this.journal.reports().slice(0, 40)) {
       const current = await readConfig(this.paths);
       if (current?.disconnecting || !current) return;
-      if (!disabled.has(targetId) && current.projects.some(project => project.id === targetId)) {
+      if (!targetId || (!disabled.has(targetId) && current.projects.some(project => project.id === targetId))) {
         try { await this.transport.report(report, signal); } catch (error) {
           if (!(error instanceof RunnerError) || !error.definitive || error instanceof AccessWithdrawn) throw error;
           if (error instanceof TargetWithdrawn && report.status === "running") {
@@ -193,79 +210,230 @@ export class Runner {
       ...base, claimLimit: Math.max(1, 4 - this.pending.size), openThreads: sessionThreads,
     }, signal);
     this.journal.bind(synced.connectionId);
+    this.journal.set("online","runner",Date.now());
     for (const id of synced.disabledTargetIds) disabled.add(id);
     for (const turn of this.active) if (disabled.has(turn.target)) turn.controller.abort("withdrawn");
     for (const command of synced.commands) {
-      if (command.kind === "cancel" || this.pending.size < 4) {
+      if (command.kind !== "start" || this.pending.size < 4) {
         const lease = 4 * 60_000;
         this.pending.set(command.outboxId, { command, until: now + lease, expiresAt: wallTime + lease });
       }
     }
-    const commands = [...this.pending.values()].sort((a, b) =>
-      Number(b.command.kind === "cancel") - Number(a.command.kind === "cancel"));
+    for (const grant of synced.softwareGrants ?? []) this.journal.rememberGrant(grant);
+    // A command is a fresh lease from Context. An explicit grant observation takes precedence.
+    for (const command of synced.commands) {
+      const observed = [...preflight.softwareGrants ?? [],...synced.softwareGrants ?? []].some(g =>
+        g.softwareTargetId === command.softwareTargetId && g.softwareGrantUserId === command.softwareGrantUserId);
+      if (!observed) this.journal.rememberGrant(command);
+    }
+    await this.reads(synced,disabled,signal);
+    const commands = [...this.pending.values()].sort((a,b) => Number(b.command.kind === "cancel") - Number(a.command.kind === "cancel"));
     for (const { command } of commands) {
       signal.throwIfAborted();
       const current = await readConfig(this.paths);
       if (!current || current.disconnecting) return;
+      if (command.kind === "update_settings") {
+        this.pending.delete(command.outboxId);
+        const claim = this.journal.begin(command);
+        if (!claim) continue;
+        try {
+          const settings = { ...this.journal.get("settings","runner"), ...command.settings };
+          defaults(current,settings);
+          this.journal.set("settings","runner",settings);
+          this.journal.finish(claim,undefined,{ status:"done",summary:"Runner settings updated." });
+        } catch (error) { this.journal.finish(claim,undefined,{ status:"failed",summary:message(error) }); }
+        this.pulse.request();
+        continue;
+      }
       const target = current.projects.find(item => item.id === command.targetId);
       if (!target || disabled.has(command.targetId)) {
         this.pending.delete(command.outboxId);
         continue;
       }
-      const session = command.kind === "start" ? undefined : this.journal.session(command.externalThreadId);
-      // A worker can attach between polls, including while sync is in flight.
       for (const turn of this.active) {
         const lane = this.refreshSession(turn);
         if (lane && lane.status !== "running") await turn.promise;
       }
-      const active = command.kind === "start" ? undefined : [...this.active].find(turn => turn.session === command.externalThreadId);
-      if (command.optionRefusal) {
-        this.pending.delete(command.outboxId);
-        const claim = this.journal.begin(command);
-        if (claim) {
-          const sessionId = command.kind === "start" ? undefined : command.externalThreadId;
-          const summary = command.kind === "start" || session?.targetId === target.id
-            ? command.optionRefusal : "This runner does not own the requested session in this project.";
-          this.journal.finish(claim, sessionId, { status: "failed", summary });
-          this.pulse.request();
-        }
-        continue;
-      }
-      if (command.kind === "cancel") {
-        this.pending.delete(command.outboxId);
-        const claim = this.journal.begin(command);
-        if (!claim) continue;
-        const allowed = session?.targetId === target.id && (!active || active.target === target.id);
-        if (allowed && active) {
-          active.controller.abort("cancel");
-          await active.promise;
-        }
-        const summary = allowed ? (active ? cancelled : "There was no active coding turn to cancel.") :
-          "This runner does not own the requested session in this project.";
-        const blocked = allowed && this.journal.session(command.externalThreadId)?.state === "blocked";
-        this.journal.finish(claim, command.externalThreadId, {
-          status: allowed ? "cancelled" : "failed", summary, ...(blocked ? { resumable: false } : {}),
-        });
-        this.pulse.request();
-        continue;
-      }
-      // A command can wait locally within its server lease. Context redelivers an unacknowledged lease after restart.
-      if (this.draining || this.active.size >= concurrentTurns || active ||
-          (session && this.journal.hasReportFor(session.id))) continue;
+      const id = command.kind === "start" ? undefined : command.externalThreadId;
+      const session = id ? this.journal.session(id) : undefined;
+      const active = id ? [...this.active].find(turn => turn.session === id) : undefined;
+      const ordinary = command.kind === "start" || (command.kind === "message" && !command.delivery && command.sendAt === undefined);
+      if (ordinary && !command.optionRefusal && (this.active.size >= concurrentTurns || active ||
+        (session && this.journal.hasReportFor(session.id)))) continue;
       this.pending.delete(command.outboxId);
       const claim = this.journal.begin(command);
       if (!claim) continue;
-      this.start(command, claim, target, session, config.fullAccess, config.path, config.kind);
+      try {
+        if (id && (!session || session.targetId !== target.id || (active && active.target !== target.id))) {
+          throw new RunnerError("This runner does not own the requested session in this project.");
+        }
+        if (command.optionRefusal) throw new RunnerError(command.optionRefusal);
+        const state = id ? this.journal.thread(id) : {};
+        if (command.expectedTurnId && state.turnId !== command.expectedTurnId) throw new RunnerError("The active turn changed.");
+        const scope = JSON.stringify([command.targetId,command.taskId]);
+        const policy = inheritAuthority(this.journal.get("task",scope) ?? {},
+          inheritAuthority(state.authority ?? {},authorityOf(command)));
+        Object.assign(claim,policy);
+        this.journal.set("claim",claim.spoolId,policy);
+        if (command.kind === "start" || command.kind === "message") this.journal.set("task",scope,policy);
+        const selected = command.kind === "start" ? command.options?.providerId ??
+          defaults(current,this.journal.get("settings","runner"),policy).providerId : state.harness;
+        const harness = resolveHarness(current,selected);
+        checkAuthority(policy,familyOf(harness),this.journal.currentGrant(policy));
+        if (command.kind === "control" && command.controlParams?.providerId) {
+          const requested = resolveHarness(current,command.controlParams.providerId);
+          checkAuthority(policy,familyOf(requested),this.journal.currentGrant(policy));
+          if (requested.id !== harness.id) throw new RunnerError("Native sessions cannot switch providers.");
+        }
+        if (command.kind === "cancel" || (command.kind === "control" && command.action === "stop")) {
+          if (active) {
+            active.controller.abort("cancel");
+            await active.promise;
+          }
+          const blocked = this.journal.session(id!)?.state === "blocked";
+          this.journal.finish(claim,id,{ status:"cancelled",summary:active ? cancelled : "There was no active coding turn to cancel.",
+            ...(blocked && { resumable:false }) });
+        } else if (command.kind === "answer_interaction") {
+          if (!active || command.interactionId !== state.interaction?.interactionId) throw new RunnerError("This question is no longer open.");
+          await this.journal.mailbox.send(active.claim.spoolId,claim.outboxId,{ kind:"answer",expectedTurnId:state.turnId,
+            interactionId:command.interactionId,response:command.interactionResponse });
+          this.journal.finish(claim,id,{ status:"running",turnId:state.turnId });
+        } else if (command.kind === "control" && !["retry","resume"].includes(command.action)) {
+          await this.control(command,claim,active);
+        } else {
+          const due = command.kind === "message" ? command.sendAt : command.kind === "control" ? command.controlParams?.sendAt : undefined;
+          if (command.kind === "message" && command.delivery === "steer" && !active) throw new RunnerError("No active turn to steer.");
+          if (command.kind === "message" && active && command.delivery !== "queue" && !due && !command.compactFirst && !command.options && !command.checkpoint) {
+            if ((command.readOnly && !state.readOnly) || JSON.stringify(policy.excludedFamilies) !== JSON.stringify(state.authority?.excludedFamilies)) {
+              throw new RunnerError("This turn cannot accept the requested execution restrictions.");
+            }
+            const result = await this.journal.mailbox.send(active.claim.spoolId,claim.outboxId,
+              { kind:"steer",text:command.text,expectedTurnId:state.turnId });
+            if (!result) throw new RunnerError("No delivery receipt.");
+            if (result.delivery !== "queued") {
+              this.journal.recordCorrection(id!,command.text);
+              this.journal.finish(claim,id,{ status:"running",...result,turnId:this.journal.thread(id!).turnId,
+                summary:result.delivery === "injected" ? "Delivered to the active turn." : "Interrupted the turn to deliver the message." });
+              continue;
+            }
+          }
+          if (id && (active || this.active.size >= concurrentTurns || (due && due > Date.now()))) {
+            this.journal.defer(claim,id,command,due ?? 0);
+          } else {
+            this.start(command,claim,target,session,current);
+          }
+        }
+      } catch (error) {
+        this.journal.finish(claim,id,{ status:"failed",summary:message(error) });
+      } finally { this.pulse.request(); }
+    }
+    for (const q of this.journal.queued()) {
+      if (this.draining || this.active.size >= concurrentTurns) break;
+      if (q.due > Date.now() || this.journal.hasReportFor(q.session) ||
+          [...this.active].some(t => t.session === q.session)) continue;
+      const current = await readConfig(this.paths);
+      if (!current || current.disconnecting) return;
+      const session = this.journal.session(q.session);
+      const target = current.projects.find(p => p.id === q.command.targetId);
+      const claim = this.journal.takeQueued(q.id,q.session);
+      if (!claim) continue;
+      if (!session || !target || disabled.has(q.command.targetId) || session.targetId !== target.id) {
+        this.journal.finish(claim,q.session,undefined);
+        continue;
+      }
+      if (claim.softwareTargetId && Date.now() - q.createdAt >= 4 * 60_000 &&
+          ![...preflight.softwareGrants ?? [],...synced.softwareGrants ?? [],...synced.commands].some(g =>
+            g.softwareTargetId === claim.softwareTargetId && g.softwareGrantRevision === claim.softwareGrantRevision &&
+            g.softwareGrantUserId === claim.softwareGrantUserId)) {
+        this.journal.finish(claim,q.session,{ status:"failed",summary:"A fresh software grant is required for this scheduled turn." });
+        continue;
+      }
+      this.start(q.command,claim,target,session,current);
     }
     return preflight.connectionId;
   }
 
-  private start(
-    command: Command, claim: Claim, target: Project, session: Session | undefined,
-    fullAccess: boolean, path: string, kind: Sync["runnerKind"],
-  ) {
+  private async reads(sync: Synced, disabled: Set<string>, signal: AbortSignal) {
+    for (const request of sync.readRequests ?? []) {
+      if (!this.transport.sendReadResult) return;
+      const config = await readConfig(this.paths);
+      if (!config || config.disconnecting) return;
+      const projects = new Map(config.projects.filter(p => !disabled.has(p.id)).map(p => [p.id,p]));
+      const result = await liveRead(request,this.journal,projects,this.paths.worktrees,signal);
+      await this.transport.sendReadResult(result,signal);
+    }
+  }
+
+  private async control(command: Extract<Command,{kind:"control"}>, claim: Claim, active?: Active) {
+    const { action, externalThreadId:id, controlParams:p } = command;
+    const state = this.journal.thread(id);
+    let archived: boolean | undefined;
+    switch (action) {
+      case "queue_edit": case "queue_delete": case "queue_send_now": {
+        const q = this.journal.queued(id).find(q => q.id === p?.queuedMessageId);
+        if (!q) throw new RunnerError("Queued message not found.");
+        if (action === "queue_send_now" && active) {
+          const policy = inheritAuthority(state.authority ?? {},authorityOf(q.command));
+          checkAuthority(policy,state.family ?? "unknown",this.journal.currentGrant(policy));
+          if ((q.command.readOnly && !state.readOnly) || (policy.expectedTurnId && policy.expectedTurnId !== state.turnId) ||
+              JSON.stringify(policy.excludedFamilies) !== JSON.stringify(state.authority?.excludedFamilies)) {
+            throw new RunnerError("Queued message restrictions do not match the active turn.");
+          }
+          if (q.command.kind !== "message" || q.command.options || q.command.compactFirst || q.command.checkpoint) {
+            throw new RunnerError("This message needs a separate turn.");
+          }
+          const queued = this.journal.takeQueued(q.id,id);
+          if (!queued) throw new RunnerError("Queued message not found.");
+          try {
+            const result = await this.journal.mailbox.send(active.claim.spoolId,claim.outboxId,
+              { kind:"steer",text:q.command.text,expectedTurnId:state.turnId });
+            if (!result || result.delivery === "queued") {
+              this.journal.defer(queued,id,q.command,0);
+              throw new RunnerError("The provider can only deliver this message on the next turn.");
+            }
+            this.journal.recordCorrection(id,q.command.text);
+            this.journal.finish(queued,id,{ status:"running", ...result,turnId:this.journal.thread(id).turnId });
+          } catch (error) {
+            if (!this.journal.queued(id).some(item => item.id === q.id)) {
+              this.journal.finish(queued,id,{ status:"failed",summary:message(error) });
+            }
+            throw error;
+          }
+        } else if (action === "queue_delete") {
+          const queued = this.journal.takeQueued(q.id,id);
+          if (queued) this.journal.finish(queued,id,undefined);
+        } else {
+          if (action === "queue_edit" && !p?.newText && p?.sendAt === undefined) throw new RunnerError("Missing queue change.");
+          const due = action === "queue_send_now" || p?.sendAt === null ? 0 : p?.sendAt ?? q.due;
+          this.journal.editQueue(q.id,id,{ ...q.command,text:p?.newText ?? q.command.text },due);
+        }
+        break;
+      }
+      case "compact": this.journal.patch(id,{ compact:true }); break;
+      case "clear_context": case "clear":
+        if (active) throw new RunnerError("Stop this turn before clearing its context.");
+        this.journal.clearContext(id);
+        break;
+      case "archive": case "unarchive":
+        if (p?.cascadeChildren) throw new RunnerError("Child sessions require separate approval.");
+        archived = action === "archive";
+        this.journal.patch(id,{ archived });
+        break;
+      case "update": {
+        if (!p) throw new RunnerError("Missing thread settings.");
+        const { title,pinned,model,providerId,reasoningLevel,serviceTier } = p;
+        if (title) this.journal.rename(id,title);
+        this.journal.patch(id,{ pinned,options:{ model,providerId,reasoningLevel,serviceTier } });
+        break;
+      }
+      default: throw new RunnerError("This session does not support this lifecycle action.");
+    }
+    this.journal.finish(claim,id,{ status:active ? "running" : "idle",archived,turnId:state.turnId || undefined });
+  }
+
+  private start(command: Command, claim: Claim, target: Project, session: Session | undefined, config: Config) {
     const turn = this.track(claim, session?.id);
-    this.watch(turn, this.execute(command, claim, target, session, turn, fullAccess, path, kind));
+    this.watch(turn, this.execute(command, claim, target, session, turn, config));
   }
 
   private track(claim: Claim, session?: string) {
@@ -294,10 +462,18 @@ export class Runner {
     const spool = this.spool(claim);
     let stopping = false;
     let attached = false;
+    let lastEvent = 0;
     for (;;) {
       const lane = this.refreshSession(turn);
       if (lane && lane.status !== "running") break;
       if (signal.reason === "upgrade_drain") return;
+      // Session creation can precede turn/start. Wake again when the worker commits
+      // the running report or opens a question on an already attached session.
+      if (turn.session) {
+        const latest = this.journal.latestEvent(turn.session);
+        if (latest !== lastEvent) this.pulse.request();
+        lastEvent = latest;
+      }
       if (lane && signal.aborted && !stopping) {
         this.journal.requestStop(claim.spoolId, signal.reason);
         stopping = true;
@@ -319,8 +495,10 @@ export class Runner {
 
   private async execute(
     command: Command, claim: Claim, target: Project, prior: Session | undefined, turn: Active,
-    fullAccess: boolean, path: string, kind: Sync["runnerKind"],
+    registered: Config,
   ) {
+    const { fullAccess,path } = registered;
+    let kind = registered.kind;
     let invoked = false;
     // A drain must let a claim already in preparation reach durable ownership.
     const preparation = new AbortController();
@@ -329,15 +507,30 @@ export class Runner {
     };
     turn.controller.signal.addEventListener("abort", abort, { once: true });
     const signal = preparation.signal;
-    const sessionId = () => command.kind === "start" ? turn.session : command.externalThreadId;
+    const sessionId = () => prior?.id ?? turn.session;
     try {
-      const binary = await findBinary(kind, path);
+      const state = prior ? this.journal.thread(prior.id) : {};
+      const requested = command.kind === "start" || command.kind === "message" ? command.options : undefined;
+      const settings = defaults(registered,this.journal.get("settings","runner"),claim);
+      const startOptions = { ...settings,...state.options,...Object.fromEntries(Object.entries(requested ?? {}).filter(([,v]) => v !== undefined)) };
+      const harness = resolveHarness(registered,requested?.providerId ?? state.harness ?? startOptions.providerId);
+      if ((state.family && state.family !== familyOf(harness)) || (state.harness && state.harness !== harness.id)) throw new RunnerError("Native sessions cannot switch providers.");
+      if (claim.expectedTurnId && claim.expectedTurnId !== state.turnId) throw new RunnerError("The active turn changed.");
+      const scope = JSON.stringify([claim.targetId,claim.taskId]);
+      const policy = inheritAuthority(this.journal.get("task",scope) ?? {},inheritAuthority(state.authority ?? {},authorityOf(claim)));
+      this.journal.set("task",scope,policy);
+      Object.assign(claim,policy);
+      checkAuthority(policy,familyOf(harness),this.journal.currentGrant(policy));
+      if (startOptions.serviceTier && harness.adapter !== "codex_app_server") throw new RunnerError("Service tier is unavailable for this provider.");
+      if (startOptions.reasoningLevel && ["gateway_http","acp"].includes(harness.adapter)) throw new RunnerError("Reasoning level is unavailable for this provider.");
+      if (harness.kind === "codex" || harness.kind === "claude_code") kind = harness.kind;
+      const binary = harness.adapter === "cli" || harness.adapter === "codex_app_server"
+        ? await findBinary(kind,path) : "";
       let cwd: string;
-      const startOptions = command.kind === "start" ? command.options : undefined;
       if (command.kind === "start") {
         cwd = await workingDirectory(target, this.paths.worktrees, claim.spoolId, signal, startOptions?.baseBranch, command.readOnly);
       } else {
-        if (!prior || prior.targetId !== target.id || prior.state !== "idle") {
+        if (!prior || prior.targetId !== target.id || (prior.state !== "idle" && !(prior.state === "blocked" && command.kind === "control" && ["retry","resume"].includes(command.action)))) {
           throw new RunnerError("This native session is unavailable or needs attention in its original project.");
         }
         cwd = prior.cwd;
@@ -349,12 +542,17 @@ export class Runner {
         preparation.abort("withdrawn");
       }
       signal.throwIfAborted();
+      if (!config || JSON.stringify(config.harnesses) !== JSON.stringify(registered.harnesses)) throw new RunnerError("Runner registration changed.");
       this.journal.invoke(claim, cwd, prior?.id);
       invoked = true;
-      const gitDirs = command.readOnly ? [] : await writableGitDirectories(cwd, this.paths.root);
+      const gitDirs = command.readOnly || harness.adapter === "gateway_http" ? [] : await writableGitDirectories(cwd, this.paths.root);
       signal.throwIfAborted();
-      await launchLane({ claim, title: prior?.title ?? claim.title, options: {
-        kind, cwd, binary, path, fullAccess, readOnly: command.readOnly, prompt: command.text, sessionId: prior?.id,
+      const freshContext = state.compact || (command.kind === "message" && command.compactFirst);
+      const compact = freshContext || state.reload || command.kind === "control";
+      const prompt = command.kind === "control" ? "Continue the outstanding work. Do not repeat completed operations." : command.text;
+      await launchLane({ claim,harness,checkpoint:command.checkpoint,instructions:config.instructions,externalId:prior?.id,compact,title: prior?.title ?? claim.title, options: {
+        ...policy, kind, cwd, binary, path, fullAccess, readOnly: command.readOnly || state.readOnly, prompt,
+        sessionId: freshContext || state.nativeId === "" ? undefined : state.nativeId ?? prior?.id,
         stateRoot: this.paths.root, spool: this.spool(claim), startOptions, gitDirs,
         executionMode: config?.executionMode ?? (fullAccess ? "local_yolo" : "local_workspace"),
         buildDepth: (prior ? this.journal.sessionDepth(prior.id) : startOptions?.buildDepth) ??
@@ -516,6 +714,7 @@ export async function run(
         if (signal.aborted) break;
         error = failure instanceof RunnerError ? failure : new RunnerError(message(failure));
         retry = Math.min(4, retry + 1);
+        journal.set("online","runner",0);
         if (error.definitive) await runner.stop("withdrawn");
       }
       if (release?.expired && release.rollback("verification_timeout")) return restart();

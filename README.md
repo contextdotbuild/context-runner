@@ -127,6 +127,63 @@ to name projects. Check the list before approving. The runner defaults to worksp
 access. New Git tasks use separate worktrees. Follow-ups reuse the worktree and session.
 Read-only requests fetch the current revision before starting a restricted session.
 
+### Registering session providers
+
+A connection keeps its v1 runner identity. Repeat `--harness` to set the complete
+local inventory. The first entry is the default. Context can select a registered
+ID through `options.providerId` or `options.profile`. An outbox command cannot
+supply an executable, endpoint, or wider permissions.
+
+```sh
+factory connect codex --harness codex_app_server --harness claude_code
+```
+
+Without an inventory the original single-shot CLI remains the default. The
+shortcuts are `codex`, `codex_app_server` (both use ID `codex`), `claude_code`,
+`claude-agent-acp` (ID `claude_code`), `gemini_acp` and `acp:<executable>`.
+For a named endpoint pass a JSON [harness](src/session.ts) as one argument.
+ACP and HTTP require host isolation or explicitly granted full access. They
+refuse read-only requests. ACP permissions default to denial. A third-party
+ACP route without a pinned family cannot receive restricted work.
+
+The detached worker owns the session and polls the private SQLite mailbox.
+The supervisor can read progress, steer, answer an open question, stop or
+resume, change the queue, and update defaults. A queued correction runs on
+the next available turn. Native execution receipts stay in the journal and
+are available through the live context section. A CLI that omits model
+identity gets an `unknown` model receipt. A checkpoint is context for an
+approved continuation. Restarting never reissues the original command.
+
+Starts and messages can include a structured `checkpoint` with locked decisions,
+document revisions, reviewed commits, completed and outstanding work, and open
+approvals. See [the field definitions](src/checkpoint.ts). The runner owns the
+original request, corrections, active worktree, authority and completed
+operation IDs. A supplied checkpoint cannot override those fields.
+
+A gateway registration requires `kind` and `adapter` set to `gateway_http`,
+a unique `id`, a chat-completions `url`, a pinned `family` and `model`, and an
+integer task limit in `budgetMicros`. Provision `FACTORY_GATEWAY_TOKEN` only
+in the service environment. The worker reads a settled receipt or the
+gateway's routing and cost metadata. It reserves the remaining task budget
+before each call and keeps the reservation on an ambiguous response. Configure
+a matching upstream spending cap for hard limits within a single request.
+
+### Signed instructions and offline recovery
+
+The private configuration can include `instructions` with absolute `bundle`
+and `trustFile` paths. The trusted file pins `firmId`, `audienceId`, `targetId`,
+`minimumGeneration`, `algorithm` (`ed25519` or `hmac-sha256`) and `key` (public
+PEM or a shared signing secret). Keep trust files under the private runner home’s `secrets` directory.
+Use owner-only files with mode 0600. See the [manifest format](src/instructions.ts).
+Sign the UTF-8 JSON of its alphabetically sorted keys and encode the signature
+in base64. The content digest is lowercase SHA-256 of the exact UTF-8 content.
+The signed estimate covers all sources combined and cannot exceed 20,000 tokens.
+
+`factory recover --bundle <signed-mirror>` verifies the mirror against
+`secrets/recovery-trust.json` in the private runner home and the highest accepted
+generation for its scope. It returns the verified instructions as JSON.
+It has no dispatch, approval or spending operation.
+
 ## Execution profiles
 
 The host sets `CONTEXT_RUNNER_PROVISIONED=sandbox` or `cloud_computer` **only when connecting a new isolated computer**. Both select `sandbox_yolo`. The host must already enforce isolation, network policy and credential boundaries. The worker skips interactive CLI permission prompts. Local installations use `local_workspace` unless explicitly connected with full access (`local_yolo`). A task cannot grant itself access. Read-only requests still take precedence.

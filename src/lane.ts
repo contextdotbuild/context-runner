@@ -1,3 +1,6 @@
+import { gatewayEnv } from "./session-gateway.js";
+import type { Harness } from "./session.js";
+import type { Config } from "./state.js";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -10,6 +13,11 @@ import { RunnerError } from "./protocol.js";
 export type Job = {
   claim: Claim;
   title: string;
+  harness?: Harness;
+  instructions?: Config["instructions"];
+  externalId?: string;
+  compact?: boolean;
+  checkpoint?: import("./checkpoint.js").WorkFacts;
   options: Omit<TurnOptions, "signal" | "session" | "result"> & { buildDepth: BuildDepth; executionMode: ExecutionMode };
 };
 
@@ -26,7 +34,9 @@ async function launch(job: Job, journal: Journal, scopeUnit?: string) {
   const [binary, ...args] = scopeUnit
     ? ["/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--unit=" + scopeUnit, "--", ...program]
     : program;
-  const child = spawn(binary, args, { detached: true, stdio: ["pipe", "ignore", "ignore"] });
+  const env = job.harness?.adapter === "gateway_http" ? gatewayEnv(process.env) : { ...process.env };
+  if (job.harness?.adapter !== "gateway_http") delete env.FACTORY_GATEWAY_TOKEN;
+  const child = spawn(binary, args, { env, detached: true, stdio: ["pipe", "ignore", "ignore"] });
   let exited = false;
   child.once("error", () => { exited = true; });
   child.once("exit", () => { exited = true; });
@@ -43,7 +53,7 @@ async function launch(job: Job, journal: Journal, scopeUnit?: string) {
 }
 
 export async function launchLane(job: Job, journal: Journal) {
-  if (process.platform === "linux" && existsSync("/usr/bin/systemd-run") &&
+  if (job.harness?.adapter !== "gateway_http" && process.platform === "linux" && existsSync("/usr/bin/systemd-run") &&
       await launch(job, journal, "context-lane-" + job.claim.spoolId + ".scope")) return;
   if (!await launch(job, journal)) throw new RunnerError("Could not start the detached worker.");
 }

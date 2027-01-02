@@ -1,3 +1,4 @@
+import { authorityOf, checkAuthority } from "./authority.js";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access, readFile, stat } from "node:fs/promises";
@@ -10,8 +11,10 @@ import type { Installed } from "./toolkit.js";
 import { isReasoningLevel, record, RunnerError, type RunnerKind, type Report, type StartOptions } from "./protocol.js";
 
 export type Outcome = Pick<Report, "status" | "summary" | "fullReport" | "prUrl">;
-type DecoderCallbacks = { session: (id: string) => void; result: (outcome: Outcome) => void };
-export type TurnOptions = {
+type DecoderCallbacks = { observedModel?: (model: string) => void; session: (id: string) => void; result: (outcome: Outcome) => void };
+export type TurnOptions = import("./authority.js").Authority & {
+  currentGrant?: () => import("./authority.js").Grant | undefined;
+  instructionEnv?: NodeJS.ProcessEnv;
   executionMode?: ExecutionMode;
   buildDepth?: BuildDepth;
   toolkit?: Installed[];
@@ -71,7 +74,7 @@ function redactFields(text: string) {
 
 const knownToken = /sk-[\w-]{12,}|sk_(?:live|test)_[\w-]+|gh[pousr]_\w+|github_pat_\w+|xox[baprs]-[\w-]+|AIza[\w-]{20,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/gu;
 
-function redactDiagnostic(text: string) {
+export function redactDiagnostic(text: string) {
   const masked = text
     // The capture limit can cut a key off before the end marker.
     .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/giu, "[redacted]")
@@ -115,8 +118,10 @@ function modelArgs(flag: string, model: string | undefined) {
 const gitHosts = ["github.com", "*.github.com", "ssh.github.com", "gitlab.com", "*.gitlab.com", "registry.npmjs.org", "*.npmjs.org"];
 
 /** The environment a coding CLI runs in: the approved PATH, without the caller's nested-provider and Git routing variables. */
-function cliEnv(path: string) {
+export function cliEnv(path: string) {
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: path };
+  delete env.FACTORY_GATEWAY_TOKEN;
+  delete env.CONTEXT_EXECUTION_AUTHORITY;
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
   for (const key of Object.keys(env)) if (key.startsWith("GIT_") || key.startsWith("CONTEXT_RUNNER_")) delete env[key];
@@ -269,7 +274,7 @@ function ended(status: "idle" | "failed", text: string): Outcome {
   return { status: prUrl ? "pr_opened" : status, ...reportText(text), prUrl };
 }
 
-function success(text: string | undefined) {
+export function success(text: string | undefined) {
   return ended("idle", text ?? "The coding turn finished.");
 }
 
@@ -299,6 +304,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
       if (plainFailure.length < maxDiagnosticInput) plainFailure += (line + "\n").slice(0, maxDiagnosticInput - plainFailure.length);
       return;
     }
+    if (typeof event.model === "string") callbacks.observedModel?.(event.model);
     if (event.type === "thread.started") attach(event.thread_id);
     if (event.type === "item.completed") {
       const item = record(event.item);
@@ -322,6 +328,8 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
       if (kind === "claude_code") {
         const data = parseJson(buffer);
         if (data?.type !== "result") return;
+        const models = Object.keys(record(data.modelUsage));
+        if (models.length === 1) callbacks.observedModel?.(models[0]);
         const failed = data.is_error === true || data.subtype !== "success";
         if (data.session_id !== undefined || !failed) attach(data.session_id);
         const errors = Array.isArray(data.errors) ? data.errors.filter(error => typeof error === "string").join("\n") : undefined;
@@ -344,6 +352,7 @@ export function outputDecoder(kind: RunnerKind, expected: string | undefined, ca
 }
 
 export async function runTurn(options: TurnOptions): Promise<void> {
+  checkAuthority(options,options.kind === "codex" ? "openai" : "anthropic",options.currentGrant?.());
   const mcpServers = options.kind === "codex" && options.readOnly
     ? await codexMcpServers(options.binary, options.cwd, options.path, options.signal) : [];
   const { args, expected } = launchArgs(
@@ -379,7 +388,8 @@ async function supervise(
 ) {
   await new Promise<void>((resolve, reject) => {
     // Nested-provider and Git routing variables describe the caller, not the approved project.
-    const env = cliEnv(options.path);
+    checkAuthority(options,options.kind === "codex" ? "openai" : "anthropic",options.currentGrant?.());
+    const env = operatorEnv(options);
     if (options.executionMode) env.CONTEXT_EXECUTION_MODE = options.readOnly ? "read_only" : options.executionMode;
     if (options.buildDepth) {
       env.CONTEXT_BUILD_DEPTH = options.buildDepth;
@@ -471,4 +481,10 @@ async function supervise(
       } catch (failure) { reject(failure); }
     });
   });
+}
+
+export function operatorEnv(options: Pick<TurnOptions, "path" | "instructionEnv"> & import("./authority.js").Authority) {
+  const authority = authorityOf(options);
+  return { ...cliEnv(options.path), ...options.instructionEnv,
+    ...(Object.keys(authority).length && { CONTEXT_EXECUTION_AUTHORITY: JSON.stringify(authority) }) } as NodeJS.ProcessEnv;
 }

@@ -1,3 +1,4 @@
+import { checkAuthority, type Authority, type Grant } from "./authority.js";
 import { RunnerError } from "./protocol.js";
 
 export type ExecutionMode = "sandbox_yolo" | "local_workspace" | "local_yolo";
@@ -31,6 +32,7 @@ export function executionProfile({ provisioned, fullAccess, depth = "quick_chang
 /** Families come from execution receipts. Never infer them from the requested model or alias. */
 export type ReviewReceipt = { actualFamily: string; actualModel: string; passed: boolean };
 export function verifyBuild(depth: BuildDepth, evidence: {
+  authority?: Authority; currentGrant?: Grant;
   build: boolean; typecheck?: boolean; renders?: number; expectations?: boolean; tests?: boolean;
   rounds: readonly (readonly ReviewReceipt[])[]; repairWaves: number;
 }) {
@@ -48,6 +50,7 @@ export function verifyBuild(depth: BuildDepth, evidence: {
         typeof actualModel !== "string" || !actualModel.trim()) return false;
     const family = actualFamily.trim().toLowerCase();
     const model = actualModel.trim().toLowerCase();
+    try { checkAuthority(evidence.authority ?? {}, family, evidence.currentGrant); } catch { return false; }
     if (executions.has(model) && executions.get(model) !== family) return false;
     executions.set(model, family);
     families.add(family);

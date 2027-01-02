@@ -1,3 +1,4 @@
+import { copyRuntime } from "./runtime.js";
 import { randomBytes } from "node:crypto";
 import { chmod, cp, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -126,6 +127,7 @@ export async function installRelease(paths: Paths) {
   await mkdir(temporary, { mode: 0o700 });
   try {
     await cp(code, join(temporary, "dist"), { recursive: true });
+    await copyRuntime(temporary);
     await writeAtomic(join(temporary, "package.json"), JSON.stringify({ type: "module", version }));
     await writeFile(join(temporary, "pending_verification"), "", { mode: 0o600 });
     await rename(temporary, join(paths.installed, release));

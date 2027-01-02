@@ -1,6 +1,9 @@
+import { authorityOf, type Authority } from "./authority.js";
+import { SessionStore } from "./session-store.js";
+import { chmodSync } from "node:fs";
+import { redactDiagnostic } from "./adapters.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import type { DatabaseSync } from "node:sqlite";
 import type { BuildDepth, ExecutionMode } from "./profile.js";
 import { RunnerError, version, type Command, type Report } from "./protocol.js";
 
@@ -12,7 +15,7 @@ export type Lane = {
   lastHeartbeatAt: number; logPath: string; stopReason: StopReason | null; sessionId: string | null;
 };
 
-type Phase = "preparing" | "invoked" | "finished";
+type Phase = "queued" | "preparing" | "invoked" | "finished";
 export type Session = {
   id: string;
   targetId: string;
@@ -21,7 +24,7 @@ export type Session = {
   updatedAt: number;
   state: "running" | "idle" | "blocked";
 };
-export type Claim = {
+export type Claim = Authority & {
   outboxId: string;
   taskId: string;
   targetId: string;
@@ -33,14 +36,16 @@ export type Claim = {
   title: string;
   spoolId: string;
 };
-type Outcome = Pick<Report, "status" | "resumable" | "summary" | "fullReport" | "prUrl" | "question">;
+type Outcome = Pick<Report, "status" | "resumable" | "summary" | "fullReport" | "prUrl" | "question" | "receipt" | "delivery" | "turnId" | "pendingInteraction" | "archived">;
 
-export class Journal {
-  private db: DatabaseSync;
+export class Journal extends SessionStore {
 
   constructor(path: string) {
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
-    this.db = new DatabaseSync(path);
+    const db = new DatabaseSync(path);
+    if (path !== ":memory:") chmodSync(path, 0o600);
+    db.exec("PRAGMA busy_timeout = 5000");
+    super(db);
     this.db.exec(`
       PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
@@ -69,7 +74,7 @@ export class Journal {
 
   close() { this.db.close(); }
 
-  private transaction<T>(fn: () => T): T {
+  transaction<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const value = fn();
@@ -95,19 +100,26 @@ export class Journal {
   }
 
   begin(command: Command): Claim | undefined {
-    const thread = command.kind === "start" ? command.title : command.externalThreadId;
+    const thread = command.kind === "start" ? command.title : command.kind === "update_settings" ? undefined : command.externalThreadId;
     const options = command.kind === "start" ? command.options : undefined;
+    const policy = authorityOf(command);
+    const { kind, outboxId, taskId, targetId, idempotencyKey, text, workUrl, authorName, optionRefusal, readOnly,
+      title: _title, externalThreadId: _thread, options: _options, ...extensions } = command as Command & {
+      title?: string; externalThreadId?: string; options?: unknown };
     const digest = createHash("sha256").update(JSON.stringify([
       command.kind, command.taskId, command.targetId, command.text, command.workUrl, command.authorName, thread,
       ...(options?.model || options?.reasoningLevel || options?.baseBranch
         ? [options.model, options.reasoningLevel, options.baseBranch] : []),
       ...(options?.buildDepth ? [options.buildDepth] : []),
       ...(command.optionRefusal ? [command.optionRefusal] : []),
+      ...(Object.keys(extensions).length ? [extensions] : []),
+      ...(options?.providerId || options?.serviceTier ? [options.providerId,options.serviceTier] : []),
+      ...(command.kind === "message" && command.options ? [command.options] : []),
       ...(command.readOnly ? ["read-only"] : []),
     ])).digest("hex");
     return this.transaction(() => {
       const existing = this.db.prepare("SELECT * FROM claims WHERE outboxId = ? OR operation = ?")
-        .all(command.outboxId, command.idempotencyKey) as Claim[];
+        .all(command.outboxId, command.idempotencyKey) as unknown as Claim[];
       if (existing.length) {
         const [first] = existing;
         if (existing.length !== 1 || first.digest !== digest ||
@@ -120,8 +132,33 @@ export class Journal {
       const spoolId = randomUUID();
       this.db.prepare("INSERT INTO claims VALUES (?, ?, ?, ?, ?, 'preparing', NULL, NULL, ?, ?)")
         .run(command.outboxId, command.taskId, command.targetId, command.idempotencyKey, digest, title, spoolId);
-      return { outboxId: command.outboxId, taskId: command.taskId, targetId: command.targetId,
+      this.set("claim",spoolId,policy);
+      return { ...policy, outboxId: command.outboxId, taskId: command.taskId, targetId: command.targetId,
         operation: command.idempotencyKey, digest, phase: "preparing", cwd: null, sessionId: null, title, spoolId };
+    });
+  }
+
+  recordCorrection(id: string, text: string) {
+    this.transaction(() => {
+      const cp = this.get("checkpoint",id);
+      if (cp) this.set("checkpoint",id,{ ...cp,corrections:[...cp.corrections,text].slice(-6) });
+    });
+  }
+
+  defer(claim: Claim, session: string, command: Command, due: number) {
+    this.transaction(() => {
+      this.editQueue(claim.outboxId,session,command,due);
+      this.db.prepare("UPDATE claims SET phase='queued', sessionId=? WHERE outboxId=?").run(session,claim.outboxId);
+      this.enqueue(claim,session,{ status: "queued",delivery: "queued" });
+    });
+  }
+
+  takeQueued(id: string, session: string) {
+    return this.transaction(() => {
+      const row = this.db.prepare("UPDATE claims SET phase='preparing' WHERE outboxId=? AND sessionId=? AND phase='queued' RETURNING *")
+        .get(id,session) as Claim | undefined;
+      if (row) this.editQueue(id,session);
+      return row && { ...row,...this.get("claim",row.spoolId) };
     });
   }
 
@@ -164,8 +201,12 @@ export class Journal {
     return this.db.prepare("SELECT * FROM sessions WHERE id = ?").get(id) as Session | undefined;
   }
 
-  sessions() {
-    return this.db.prepare("SELECT * FROM sessions WHERE state != 'blocked' ORDER BY updatedAt DESC, id").all() as Session[];
+  sessions(includeFailed = false) {
+    return this.db.prepare("SELECT * FROM sessions WHERE ? OR state != 'blocked' ORDER BY updatedAt DESC, id").all(Number(includeFailed)) as Session[];
+  }
+
+  rename(id: string, title: string) {
+    this.db.prepare("UPDATE sessions SET title=?,updatedAt=? WHERE id=?").run(title,Date.now(),id);
   }
 
   attach(claim: Claim, id: string, cwd: string, title: string, advertiseRunning: boolean) {
@@ -200,16 +241,26 @@ export class Journal {
     });
   }
 
+  progress(claim: Claim, sessionId: string, outcome: Outcome) {
+    // A supervisor observing the timeline must also see the corresponding report.
+    this.transaction(() => this.enqueue(claim,sessionId,outcome));
+  }
+
   private enqueue(claim: Claim, sessionId: string | undefined, outcome: Outcome) {
+    if (outcome.receipt) this.set("execution",claim.spoolId,outcome.receipt);
+    if (sessionId && this.session(sessionId)?.targetId === claim.targetId) {
+      this.event(sessionId,{ ...outcome,summary: outcome.summary && redactDiagnostic(outcome.summary) });
+    }
     const report: Report = {
-      contractVersion: version, reportId: randomUUID(), taskId: claim.taskId, outboxId: claim.outboxId,
+      contractVersion: version, reportId: randomUUID(), taskId: claim.taskId || undefined, outboxId: claim.outboxId,
       externalThreadId: sessionId, ...outcome,
     };
     this.db.prepare("INSERT INTO reports (targetId, payload) VALUES (?, ?)").run(claim.targetId, JSON.stringify(report));
   }
 
   unfinished() {
-    return this.db.prepare("SELECT * FROM claims WHERE phase != 'finished'").all() as Claim[];
+    return (this.db.prepare("SELECT * FROM claims WHERE phase IN ('preparing','invoked')").all() as unknown as Claim[])
+      .map(c => ({ ...c, ...this.get("claim",c.spoolId) }));
   }
 
   reports() {

@@ -4,7 +4,8 @@ const writes = { "leads.create": "Create leads", "work.open": "Open work items",
 const proposals = { "work.update": "Work updates", "approvals.propose": "Approval cards" };
 const intake = { "leads.create": "Contact requests" };
 
-export type AppKind = "internal_app" | "public_website";
+export const appKinds = ["internal_app", "public_website", "mobile_app"] as const;
+export type AppKind = typeof appKinds[number];
 export type AppManifest = {
   name: string;
   slug: string;
@@ -44,8 +45,8 @@ export function validateAppManifest(value: unknown): AppManifest {
       typeof slug !== "string" || slug.length > 50 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
     throw new Error("Invalid app name or slug");
   }
-  if (kind !== "internal_app" && kind !== "public_website") throw new Error("Invalid app kind");
-  const internal = kind === "internal_app";
+  if (kind !== "internal_app" && kind !== "public_website" && kind !== "mobile_app") throw new Error("Invalid app kind");
+  const internal = kind !== "public_website";
   const mode = internal ? "context_design_system" : "company_brand";
   if (themeMode !== mode) throw new Error("Expected theme mode " + mode);
   const s = fields(scopes, ["read", "writeInternal", "proposeApprovals", "publicIntake"]);
@@ -67,7 +68,7 @@ function labels<T extends string>(names: Record<T, string>, selected: readonly s
 
 export function renderPublishSummary(value: unknown): string {
   const { scopes, kind } = validateAppManifest(value);
-  const readable = kind === "internal_app" ? labels(reads, scopes.read)
+  const readable = kind !== "public_website" ? labels(reads, scopes.read)
     : scopes.read.map(key => "Published Library page " + key.slice("library.public:".length));
   const lines = ["Can read: " + (readable.join(", ") || "Nothing") + "."];
   function add(prefix: string, items: string[]) {
@@ -76,7 +77,7 @@ export function renderPublishSummary(value: unknown): string {
   add("Can change", labels(writes, scopes.writeInternal));
   add("Can propose", labels(proposals, scopes.proposeApprovals));
   add("Can accept", labels(intake, scopes.publicIntake));
-  lines.push(kind === "internal_app"
+  lines.push(kind !== "public_website"
     ? "Cannot read: Personal email, private 1:1s, or restricted channels."
     : "Cannot read: Internal company data.");
   return lines.join(" ");

@@ -1,7 +1,7 @@
 {
   "name": "@contextbuild/factory",
   "version": "0.3.5",
-  "description": "Persistent Context runner for Claude Code and Codex",
+  "description": "Local software verification, app starters and the Context runner",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -11,7 +11,12 @@
   "bugs": {
     "url": "https://github.com/contextdotbuild/context-runner/issues"
   },
-  "keywords": ["context", "claude-code", "codex", "coding-agents", "mcp"],
+  "keywords": [
+    "context",
+    "verification",
+    "mcp",
+    "expo"
+  ],
   "publishConfig": {
     "access": "public"
   },
@@ -25,17 +30,21 @@
     "./app-manifest": "./dist/app-manifest.js",
     "./app-scaffold": "./dist/app-scaffold.js",
     "./dist/*": "./dist/*",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./bakeoff": "./dist/bakeoff.js",
+    "./mobile-scaffold": "./dist/mobile-scaffold.js"
   },
   "bin": {
-    "context-runner": "./dist/cli.js"
+    "context-runner": "./dist/cli.js",
+    "factory": "./dist/cli.js"
   },
   "engines": {
     "node": ">=22.13.0"
   },
   "files": [
     "dist",
-    "templates/app"
+    "templates/app",
+    "templates/mobile"
   ],
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",
@@ -52,5 +61,9 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
   }
 }

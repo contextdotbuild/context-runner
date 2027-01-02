@@ -1,25 +1,131 @@
-# Context Runner
+# Context Factory
 
-`@contextbuild/factory` provides the execution core. Existing installations keep the `context-runner` command, state directory and connection.
+Write down the expected behaviour, run the project's checks and verify the result
+with two independent reviewers. The local workflow needs Node.js 22.13 or later
+on macOS or Linux. No Context account is required. [MIT license](LICENSE).
 
-Connect Claude Code or Codex to [Context](https://context.build) from a Mac or a Linux machine. Once the runner checks in, you can close the terminal and start or follow up on coding tasks from Context. The runner starts the coding CLI for approved turns.
-
-## Connect
-
-You need a Context account, Git, Node.js 22.13 or later, and Claude Code or Codex installed and signed in. From your project folder, run one of these commands and approve the connection in your browser.
+## Start in a trusted project
 
 ```sh
-npx --yes github:contextdotbuild/context-runner connect claude
-npx --yes github:contextdotbuild/context-runner connect codex
+npx @contextbuild/factory init
+npm run verify:task
+npx @contextbuild/factory canary
 ```
 
-The runner shares the project you run it from. It also shares the other Git repositories in the same folder, once each, so many copies of one repository count as one project. It names each one with its GitHub repository, so Context can tell which project you mean. It does not do this when the project sits directly in your home folder, and it shares at most 50 projects it finds by itself.
+Before the npm release, substitute `npx --yes github:contextdotbuild/context-runner`
+for `npx @contextbuild/factory`, or run `npm ci` and use `node dist/cli.js` from a checkout.
+Installed packages expose both `factory` and `context-runner`.
 
-The runner connects to `https://app.context.build/mcp/runner` by default. Use `--name <label>` to set the connection name and repeat `--project <dir>` to share several projects. Use `--staging` or `--url <mcp-runner-url>` to choose another endpoint explicitly.
+1. Run `init`. Fill in `EXPECTATIONS.md` with the starting state, first actions,
+   visible results and setup. Existing expectations and verification scripts stay intact.
+2. Check the new `verify:task` script before running it. It chains the available
+   build, typecheck and test scripts, falling back to `node --test`. Add the checks
+   your project needs. An empty suite provides no evidence.
+3. Give two reviewers from different executing families the same revision and
+   expectations. Keep them blind to the builder and each other's findings.
+   After a repair, repeat the checks and obtain fresh reviews.
+4. Pass the actual receipts to the library. A successful canary checks the runner
+   itself. It never certifies your project.
 
-On a personal computer the runner defaults to workspace-write access. Claude Code runs in a sandbox that can edit the project, create a branch and push to GitHub, and cannot read the runner's saved connection. Codex uses workspace-write access with network so it can push. Pass `--full-access` or `--yolo` during setup to grant the coding CLI unrestricted access. New Git tasks use a separate worktree. Follow-ups reuse the worktree and coding session.
+```js
+import { verifyBuild } from "@contextbuild/factory";
 
-When Context marks a request read-only, the runner first fetches the project's latest code from its remote, then runs the coding CLI so it can only read: Claude Code gets only its file reading tools, and Codex runs in its read-only sandbox with your MCP servers switched off for that run. Nothing is written and nothing goes over the network, even on a runner with full access. When it checks in, the runner tells Context its version and whether its sessions run in a sandbox.
+const accepted = verifyBuild("verified_build", {
+  expectations: true, build: true, tests: true, repairWaves: 0,
+  rounds: [[
+    { actualFamily: "family-a", actualModel: "revision-a", passed: true },
+    { actualFamily: "family-b", actualModel: "revision-b", passed: true },
+  ]],
+});
+```
+
+The values above illustrate the receipt format. Collect them from real executions.
+The verifier checks the evidence you supply. It does not commission reviewers.
+
+## Local MCP server
+
+Launch `factory mcp` in the project directory. For a client that launches commands
+directly, use this stdio configuration after installing the package.
+
+```json
+{
+  "mcpServers": {
+    "factory": { "command": "factory", "args": ["mcp"] }
+  }
+}
+```
+
+| Tool | Input and effect |
+| --- | --- |
+| `factory_init` | `{}` adds missing expectations and verification setup in the working directory. |
+| `factory_scaffold_app` | `{"name":"Contacts","slug":"contacts","kind":"mobile_app"}` creates a new child directory named by the slug. |
+| `factory_verify_manifest` | Pass the parsed `context-app.json` as `manifest` to check permissions. |
+| `factory_probe_clis` | `{}` runs fixed version probes on the server's PATH. |
+| `factory_canary` | `{}` runs the disposable runner check. |
+| `factory_bakeoff_report` | Pass the holdout as `{"tasks":[...]}` for a local comparison. |
+
+Use a trusted PATH. The server accepts no shell commands, credentials or arbitrary
+file paths. Only the first two tools write to the project.
+
+## Replay a blind holdout
+
+Use `runBakeoff({ tasks })` and `shouldPromote({ tasks })` from
+`@contextbuild/factory/bakeoff`. Collect 12 to 20 distinct tasks before tuning.
+Each task has an opaque `id` and three runs keyed by `frontier`, `everyday` and
+`deepseek_zdr`. Keep the assignments hidden until review is complete.
+
+- Each run has boolean `expectations`, `build`, `tests`, `safety` and `uiTaste`
+  results, optional integer `chargedCredits` and chronological `waves`.
+- Each wave has one `builder` receipt, arrays of `reads` and `ui` receipts, and
+  `rounds` containing pairs of blind reviews. Use the execution keys in the
+  exported `mixes`. Include every repair and review, even when the task fails.
+- Import settled `source: "provider"` records with unique `receiptId`, `actualModel`
+  and integer `costMicros` (millionths of a US dollar). Reviewers also report
+  `actualFamily`, `blind: true` and `passed`. The retention-restricted builder
+  requires `gateway: "vercel_ai_gateway"`, `region: "us"` and `zdr: true`.
+  The caller verifies provenance. Replay never calls a paid endpoint.
+
+The [synthetic fixture](test/fixtures/holdout.mjs) shows the input shape.
+Cost per acceptance divides **all** spend by accepted tasks and returns `null`
+when none pass. Credits round up once per task at $0.005 each unless actual
+charges are supplied. Median and nearest-rank P95 cover every task. At $0.01
+retail per credit, each task must return at least twice its cost to pass `meets2x`.
+Promotion requires a single `sol` baseline, at most 60% of its cost per acceptance
+and no safety or visual-quality failures.
+
+## Mobile starter
+
+Use `scaffoldApp` below with `kind: "mobile_app"`. The React Native / Expo project
+includes a server-side SDK handler for Sign in with Context and an Exact HTTPS OTA
+manifest for both native hosts. See the [mobile setup](templates/mobile/README.md)
+for the customer-specific addresses, app IDs and update verification key.
+
+`checkMobileReleaseReadiness` checks store operator receipts before returning
+the five-step handoff. Supply the customer ID, HTTPS privacy policy and both
+targets as shown in [MobileRelease](src/mobile-scaffold.ts). Use an isolated
+cloud macOS runner for iOS and Linux for Android. The customer must own both
+active accounts. This check does not sign in, submit builds or verify live stores.
+
+## Optional Context Cloud or Self-Hosted connection
+
+Bring your own official coding CLI. Install it and sign in locally, then choose
+its identifier from `factory --help`. You also need Git and a Context account.
+
+```sh
+factory connect <cli> --build-depth verified_build
+factory connect <cli> --url https://context.example.org/mcp/runner
+```
+
+The first command uses Context Cloud. The second selects your self-hosted server.
+Approve the displayed projects in your browser. The background service then
+accepts approved turns and follow-ups even after the terminal closes.
+
+The runner shares the current project and discovers up to 50 adjacent Git
+repositories, deduplicated by repository. It skips discovery directly under your
+home folder. Use `--name <label>` to label a connection and repeat `--project <dir>`
+to name projects. Check the list before approving. The runner defaults to workspace
+access. New Git tasks use separate worktrees. Follow-ups reuse the worktree and session.
+Read-only requests fetch the current revision before starting a restricted session.
 
 ## Execution profiles
 
@@ -102,11 +208,11 @@ npm run typecheck
 npm test
 ```
 
-Try the GitHub package directly with `npx --yes github:contextdotbuild/context-runner --help`. To exercise service installation and cleanup on Linux, run `node --test test/systemd-proof.mjs` after building. This proof needs a running user systemd manager and the util-linux `script` command. `test/update-proof.mjs` installs an old release tag as a real background service and updates it; CI runs it on macOS and Linux.
+Try the GitHub package directly with `npx --yes github:contextdotbuild/context-runner --help`. To exercise service installation and cleanup on Linux, run `node --test test/systemd-proof.mjs` after building. This proof needs a running user systemd manager and the util-linux `script` command. `test/update-proof.mjs` installs an old release tag as a real background service and updates it; CI runs it on Linux.
 
-## Managed web apps
+## App scaffolding
 
-Generate a TypeScript, React and SQLite project in a new directory. The export
+For web apps, generate a TypeScript, React and SQLite project in a new directory. The export
 includes the server kit, its types, a permission manifest and a local preview.
 
 ```ts
@@ -126,7 +232,7 @@ An internal app uses `context_design_system`. A `public_website` uses
 `validateAppManifest` takes parsed JSON. Declare each of these four lists,
 using an empty array for no access. Unknown keys and permissions are rejected.
 
-| Scope | Internal app | Public website |
+| Scope | Internal or mobile app | Public website |
 | --- | --- | --- |
 | read | clients, leads, work, library, team | library.public:&lt;pageId&gt; |
 | writeInternal | leads.create, work.open, work.update | None |
@@ -154,6 +260,4 @@ to the rate limiter with no bearer. Only the bridge decides whether to accept th
 
 `@contextbuild/factory/app-ui` supplies the CSS, React bindings, theme parser and
 live sync script. [The app](templates/app/app.tsx) renders the signed theme on
-first load and refreshes it on focus and while visible. To update the palette,
-run `node scripts/sync-app-theme.mjs <backoffice-checkout> origin/main`, review
-the token diff and refresh the checksum in `test/app-ui.test.mjs`.
+first load and refreshes it on focus and while visible.

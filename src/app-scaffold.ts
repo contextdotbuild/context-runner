@@ -1,5 +1,6 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { writeMobileStarter } from "./mobile-scaffold.js";
 import { validateAppManifest, type AppKind } from "./app-manifest.js";
 
 export type ScaffoldOptions = { directory: string; name: string; slug: string; kind: AppKind };
@@ -7,7 +8,7 @@ export type ScaffoldOptions = { directory: string; name: string; slug: string; k
 // Bundle the four small runtime modules with their declarations so exported
 // projects work independently of the runner, even before the next release.
 export function scaffoldApp({ directory, name, slug, kind }: ScaffoldOptions) {
-  const internal = kind === "internal_app";
+  const internal = kind !== "public_website";
   const manifest = validateAppManifest({
     name, slug, kind, themeMode: internal ? "context_design_system" : "company_brand",
     scopes: { read: internal ? ["clients"] : [], writeInternal: [], proposeApprovals: [],
@@ -33,6 +34,10 @@ export function scaffoldApp({ directory, name, slug, kind }: ScaffoldOptions) {
   write("kit/package.json", { name: pkg.name, version: pkg.version, private: true, type: "module", exports });
   copyFileSync(new URL("LICENSE", root), join(directory, "kit/LICENSE"));
   write("context-app.json", manifest);
+  if (kind === "mobile_app") {
+    writeMobileStarter(directory, manifest, write);
+    return manifest;
+  }
   write("package.json", {
     name: slug, private: true, type: "module", engines: pkg.engines,
     scripts: {

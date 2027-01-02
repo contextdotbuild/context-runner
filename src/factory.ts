@@ -5,3 +5,5 @@ export { depths, executionProfile, verifyBuild, type BuildDepth, type ExecutionM
 export { toolkit, probeToolkit } from "./toolkit.js";
 export * from "./app-manifest.js";
 export { scaffoldApp, type ScaffoldOptions } from "./app-scaffold.js";
+export { checkMobileReleaseReadiness, type MobileRelease } from "./mobile-scaffold.js";
+export { mixes, runBakeoff, shouldPromote, type Holdout } from "./bakeoff.js";

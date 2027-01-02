@@ -21,3 +21,10 @@ Verified Build adds written expectations, tests and independent verification.
 Use Node 22.13 or later, a private state directory, a user service and the runner MCP endpoint.
 Exercise Linux user scopes and the detached process group fallback.
 The release check needs a disposable task, a separate workspace and no access to customer work.
+
+## Managed apps
+A teammate opens a client directory from Context and sees only clients they can access.
+Like the Clients page, it follows their theme and stays readable at 390px.
+A visitor can send a contact request without seeing team data or signing in.
+Before publishing, the owner checks the permissions and previews realistic, empty and error states.
+Live requests go through the Team Server Auth Gate and the configured Context App Data Bridge.

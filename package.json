@@ -18,6 +18,15 @@
   "type": "module",
   "main": "./dist/factory.js",
   "types": "./dist/factory.d.ts",
+  "exports": {
+    ".": "./dist/factory.js",
+    "./app-sdk": "./dist/app-sdk.js",
+    "./app-ui": "./dist/app-ui.js",
+    "./app-manifest": "./dist/app-manifest.js",
+    "./app-scaffold": "./dist/app-scaffold.js",
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
+  },
   "bin": {
     "context-runner": "./dist/cli.js"
   },
@@ -25,7 +34,8 @@
     "node": ">=22.13.0"
   },
   "files": [
-    "dist"
+    "dist",
+    "templates/app"
   ],
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",
@@ -37,6 +47,10 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.9.3"
   }
 }

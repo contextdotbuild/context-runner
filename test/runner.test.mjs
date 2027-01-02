@@ -302,9 +302,26 @@ test("approved cancel stops the exact running native session and correlates the 
   assert.ok(!state.reports.some(item => item.outboxId === task.outboxId && item.status === "idle"));
 });
 
+for (const stream of ["stderr", "stdout"]) {
+  test("startup credentials on " + stream + " are masked in SQLite before delivery", async t => {
+    const { journal, target, runner, state } = await fixture(t);
+    const task = command(target.id, { text: "credentials " + stream });
+    state.commands.push(task);
+    await runner.tick(signal());
+    const pending = await until(() => journal.reports().find(item => item.report.status === "failed"));
+    assert.equal(state.attempts.length, 0);
+    assert.equal(pending.report.summary, "Startup failed: " + "[redacted] ".repeat(5) +
+      "https://[redacted]@example.com/repo http://[redacted]@example.com " + "[redacted] ".repeat(4) + "Check configuration.");
+    assert.equal(pending.report.fullReport, undefined);
+    await runner.tick(signal());
+    assert.deepEqual(state.reports, [pending.report]);
+    assert.deepEqual(journal.reports(), []);
+  });
+}
+
 for (const [text, summary] of [
   ["login failure", "Not logged in · Please run /login"],
-  ["sandbox failure", "Error: sandbox required but unavailable: socat not installed"],
+  ["sandbox failure", "Error: sandbox required but unavailable: sandbox is enabled but dependencies are missing: socat not installed · install missing tools (e.g. apt install bubblewrap socat)"],
 ]) {
   test("startup after session attach reports failed and blocks the session: " + text, async t => {
     const { journal, target, runner, state, paths, config } = await fixture(t);
@@ -313,6 +330,7 @@ for (const [text, summary] of [
     state.commands.push(task);
     await runner.tick(signal());
     await until(() => journal.reports().length === 2);
+    assert.equal(journal.reports()[1].report.summary, summary);
     await runner.tick(signal());
     const [started, receipt] = state.reports;
     assert.equal(started.status, "running");

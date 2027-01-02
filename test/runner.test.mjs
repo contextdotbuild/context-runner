@@ -553,7 +553,7 @@ test("recovered failures and legacy session reads mask credentials before return
   checkMasked(report.summary);
   checkMasked(journal.timeline(id).at(-1).summary);
 
-  const legacy = message.replaceAll("\x1b", "") + "\n[redacted]\\\n  FixtureMarker\n[redacted] FixtureMarker'[0m";
+  const legacy = message.replaceAll("\x1b", "") + "\n[redacted]\\\n  FixtureMarker\n[redacted] FixtureMarker'[0m\n[redacted] FixtureMarker [redacted]'[0m";
   journal.patch(id, { output: legacy });
   const db = new (process.getBuiltinModule("node:sqlite").DatabaseSync)(paths.journal);
   try {
